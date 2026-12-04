@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""M6 downstream: frozen gene embeddings -> unseen-perturbation DE prediction.
+
+    # one assignment (embedding on the target end, raw features on the response end)
+    python scripts/run_downstream_de.py --dataset data/processed/real_v1_1 \\
+        --de K562=data/raw/pie/de/K562.parquet --de RPE1=... --de HepG2=... \\
+        --de Jurkat=... \\
+        --checkpoint runs/m5_1/stage1/s1_b6_xfer_drop00_adj_seed42/model.pt \\
+        --target-source checkpoint --response-source b0 \\
+        --out-dir runs/m6/role/b6_target_b0_response --seed 42
+
+    # the controls the reports needed, same rows / same MLP budget
+    python scripts/run_downstream_de.py ... --target-source zero      # 置零对照
+    python scripts/run_downstream_de.py ... --controls permuted-target
+
+Every run reports the **frequency baseline** (training-fold DE frequency by cell
+line x response gene) next to the MLP, plus the target-permutation control, because
+in the M6 reports that baseline beat every frozen embedding. The primary metric is
+the macro average precision over unseen perturbation targets
+(``cofi_gene.downstream.per_target_ap``); target x cell-line AP and the pooled AP
+are reported with it and never substituted for it.
+
+Leakage guards that run before anything is trained:
+
+* rows are grouped by perturbation target and the three groups must be disjoint
+  (``assert_target_groups_disjoint``);
+* only the processed dataset's recorded split is used -- this script never re-splits;
+* upstream weights are frozen and the test split is scored once, after the epoch
+  was chosen on the validation split.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:  # allow running without installation
+    sys.path.insert(0, str(ROOT / "src"))
+
+from cofi_gene.downstream import (DEFAULT_MLP, FrequencyBaseline,  # noqa: E402
+                                  assert_target_groups_disjoint, build_rows,
+                                  compare_scores, evaluate_scores, load_de_rows,
+                                  per_target_ap, permute_target_assignment, score_rows,
+                                  split_masks, train_mlp)
+from cofi_gene.manifest import (git_commit, sha256_file,  # noqa: E402
+                                utc_timestamp, write_json_atomic)
+
+SOURCES = ("checkpoint", "b0", "zero")
+
+
+def _parse_de(items) -> dict[str, str]:
+    tables: dict[str, str] = {}
+    for item in items or ():
+        if "=" not in item:
+            raise ValueError(f"--de expects CONTEXT=PATH, got {item!r}")
+        context, _, path = item.partition("=")
+        context = context.strip()
+        if not context or not path.strip():
+            raise ValueError(f"--de expects CONTEXT=PATH, got {item!r}")
+        tables[context] = path.strip()
+    return tables
+
+
+def _de_from_config(path) -> dict[str, str]:
+    import yaml
+
+    payload = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    tables = payload.get("de_tables") or {}
+    if not tables:
+        raise ValueError(f"{path} has no de_tables block")
+    return {str(name): str(value) for name, value in tables.items()}
+
+
+def _labels_from_config(path) -> dict:
+    if not path:
+        return {}
+    import yaml
+
+    payload = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return {"p_adj_threshold": payload.get("p_adj_threshold"),
+            "min_abs_log2fc": payload.get("min_abs_log2fc")}
+
+
+def encode_embeddings(dataset, checkpoint, source: str, device: str,
+                      reference_width: int | None = None) -> tuple:
+    """Frozen ``[N, D]`` matrix for one end of the pair, plus a provenance block.
+
+    ``checkpoint`` re-encodes the graph with the trained B0-B7 weights
+    (``model.encode``), ``b0`` uses the dataset's raw feature matrix (the literal
+    feature baseline: on real data that is already the 128-d B0 input), and ``zero``
+    replaces the block by zeros -- the control that shows how much of the score comes
+    from the target identity alone.
+    """
+    import numpy as np
+
+    if source == "zero":
+        if reference_width is None:
+            raise ValueError("a zero block needs the other end to fix the width")
+        return np.zeros((dataset.num_nodes, int(reference_width)), dtype=np.float32), {
+            "source": "zero", "dim": int(reference_width)}
+    if source == "b0":
+        matrix = np.asarray(dataset.X, dtype=np.float32)
+        return matrix, {"source": "b0", "dim": int(matrix.shape[1]),
+                        "note": "dataset feature matrix (raw gene priors)"}
+    if source != "checkpoint":
+        raise ValueError(f"unknown embedding source {source!r}; choose from {SOURCES}")
+    if checkpoint is None:
+        raise ValueError("an embedding source of 'checkpoint' needs --checkpoint")
+    import torch
+
+    from cofi_gene.evaluate import build_model_from_checkpoint, load_checkpoint
+    from cofi_gene.models import build_adjacencies
+
+    payload = load_checkpoint(checkpoint, map_location=device)
+    model, _run_config = build_model_from_checkpoint(payload, dataset.num_features,
+                                                     device=device)
+    model.eval()
+    encode_edges = {channel: torch.as_tensor(dataset.channel(channel).encode_edges,
+                                             dtype=torch.long, device=device)
+                    for channel in model.channels}
+    encode_weights = {channel: torch.as_tensor(dataset.channel(channel).encode_weights,
+                                               dtype=torch.float32, device=device)
+                      for channel in model.channels}
+    adjacencies = build_adjacencies(encode_edges, encode_weights, dataset.num_nodes)
+    if getattr(model, "uses_feedback", False):
+        model.set_encoding_graphs(encode_edges, encode_weights, dataset.num_nodes)
+    x = torch.as_tensor(dataset.X, dtype=torch.float32, device=device)
+    with torch.no_grad():
+        matrix = model.encode(x, adjacencies).cpu().numpy().astype(np.float32)
+    return matrix, {"source": "checkpoint", "path": str(checkpoint),
+                    "model": model.name, "dim": int(matrix.shape[1]),
+                    "trained_config": payload.get("config", {}).get("model")}
+
+
+def resolve_end_pair(dataset, args, checkpoint=None, response_checkpoint=None) -> tuple:
+    """Both ends of the design matrix, with a clear error when widths clash.
+
+    ``AGENTS.md`` §4.4 fixes one shared input width, so the two blocks must agree.
+    On real data ``dataset.X`` already has ``n_components = 128`` and a B0 checkpoint
+    is the identity, so ``b0`` and ``checkpoint`` agree; on a synthetic dataset with
+    16 features they do not, and silently padding one side would change the model.
+
+    The non-zero end is resolved first: a zero block simply inherits its width.
+    """
+    checkpoint = Path(checkpoint) if checkpoint else None
+    response_checkpoint = (Path(response_checkpoint) if response_checkpoint
+                           else checkpoint)
+
+    if args.target_source == "zero":
+        response_matrix, response_block = encode_embeddings(
+            dataset, response_checkpoint, args.response_source, args.device)
+        target_matrix, target_block = encode_embeddings(
+            dataset, None, "zero", args.device,
+            reference_width=response_matrix.shape[1])
+    else:
+        target_matrix, target_block = encode_embeddings(
+            dataset, checkpoint if args.target_source == "checkpoint" else None,
+            args.target_source, args.device)
+        response_matrix, response_block = encode_embeddings(
+            dataset, response_checkpoint, args.response_source, args.device,
+            reference_width=target_matrix.shape[1])
+    if target_matrix.shape[1] != response_matrix.shape[1]:
+        raise ValueError(
+            f"target block is {target_matrix.shape[1]}-wide but the response block is "
+            f"{response_matrix.shape[1]}-wide; use the same source on both ends or a "
+            "B0 checkpoint (128-d) for the response end")
+    return target_matrix, response_matrix, {"target": target_block,
+                                            "response": response_block}
+
+
+def _ablate_targets(rows, mask, target_matrix, response_matrix, model, args) -> dict:
+    """Diagnostic: the same trained MLP with the target block zeroed at scoring time."""
+    import numpy as np
+
+    scores = score_rows(model, rows, mask, np.zeros_like(target_matrix), response_matrix,
+                        batch_size=args.batch_size, device=args.device)
+    return {"kind": "zero-target (scoring only)",
+            **evaluate_scores(rows.subset(mask), scores, include_per_target=False)}
+
+
+def _permuted_control(rows, mask, target_matrix, response_matrix, model, args) -> dict:
+    """Diagnostic: score with the *wrong* target embedding (fixed-point-free, k seeds)."""
+    import numpy as np
+
+    subset = rows.subset(mask)
+    everything = np.ones(len(subset), dtype=bool)
+    per_permutation = []
+    for offset in range(max(1, int(args.permutations))):
+        permuted = permute_target_assignment(subset, everything,
+                                             seed=int(args.seed) + offset)
+        swapped = type(subset)(target_index=permuted,
+                               response_index=subset.response_index,
+                               context_index=subset.context_index,
+                               ref_mean=subset.ref_mean, label=subset.label,
+                               contexts=subset.contexts, gene_ids=subset.gene_ids,
+                               stats=subset.stats)
+        scores = score_rows(model, swapped, everything, target_matrix, response_matrix,
+                            batch_size=args.batch_size, device=args.device)
+        per_permutation.append(
+            evaluate_scores(swapped, scores, include_per_target=False)["macro_target_ap"])
+    return {"kind": "permuted-target",
+            "n_permutations": len(per_permutation),
+            "macro_target_ap_per_permutation": per_permutation,
+            "macro_target_ap": float(np.mean(per_permutation)) if per_permutation else None}
+
+
+def _prepare(plan: dict, args, de_tables: dict, p_adj_threshold: float,
+             min_abs_log2fc) -> tuple:
+    """Load the dataset and the DE rows **once**, so a whole matrix reuses them.
+
+    On real data the DE tables are 24M+ rows: reloading them for every model would be
+    the dominant cost of an 8-model × 3-seed matrix. The target split is checked once
+    here, before anything is trained.
+    """
+    import numpy as np
+
+    from cofi_gene.dataset import CoFiDataset
+
+    dataset = CoFiDataset.load(plan["dataset"])
+    dataset.validate()
+    flat = load_de_rows(de_tables, max_rows=args.max_rows,
+                        p_adj_threshold=p_adj_threshold, min_abs_log2fc=min_abs_log2fc)
+    rows = build_rows(flat, dataset.gene_ids, dataset.target_splits)
+    if len(rows) == 0:
+        raise ValueError("no DE row survives the graph-coverage filter; check the gene "
+                         "order before training anything")
+    masks = split_masks(rows, dataset.target_splits)
+    assert_target_groups_disjoint(rows, masks)
+    if masks["train"].sum() == 0 or masks["test"].sum() == 0:
+        raise ValueError("the recorded target split leaves the train or test group empty")
+    if args.verbose:
+        print(f"[downstream] rows={len(rows)} train={int(masks['train'].sum())} "
+              f"val={int(masks['val'].sum())} test={int(masks['test'].sum())} "
+              f"targets={np.unique(rows.target_index).size}", flush=True)
+    return dataset, flat, rows, masks
+
+
+def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoint=None,
+             response_checkpoint=None) -> dict:
+    """Encode both ends, train the MLP, evaluate and return the record (no writing)."""
+    import numpy as np
+
+    dataset, flat, rows, masks = prepared
+    target_matrix, response_matrix, blocks = resolve_end_pair(
+        dataset, args, checkpoint=checkpoint, response_checkpoint=response_checkpoint)
+    if args.verbose:
+        print(f"[downstream] {run_name}: target={blocks['target']['source']} "
+              f"response={blocks['response']['source']} width={target_matrix.shape[1]}",
+              flush=True)
+
+    trained = train_mlp(rows, masks, target_matrix, response_matrix,
+                        hidden=tuple(args.hidden), lr=args.lr, epochs=args.epochs,
+                        patience=args.patience, batch_size=args.batch_size,
+                        dropout=args.dropout, seed=args.seed, device=args.device,
+                        verbose=args.verbose)
+    model = trained["model"]
+
+    def mlp_block(mask) -> tuple:
+        scores = score_rows(model, rows, mask, target_matrix, response_matrix,
+                            batch_size=args.batch_size, device=args.device)
+        return rows.subset(mask), scores
+
+    val_rows, val_scores = mlp_block(masks["val"])
+    test_rows, test_scores = mlp_block(masks["test"])
+    payload: dict = {
+        "run_name": run_name,
+        "model": (blocks["target"].get("model") or args.target_source),
+        "seed": int(args.seed),
+        "created_at": utc_timestamp(),
+        "git_commit": git_commit(),
+        "metric": "macro_target_ap",     # the primary metric, named explicitly
+        "dataset": {
+            "processed_dir": plan["dataset"],
+            "dataset_sha256": (sha256_file(Path(plan["dataset"]) / "dataset.npz")
+                               if (Path(plan["dataset"]) / "dataset.npz").exists()
+                               else None),
+            "num_nodes": dataset.num_nodes,
+            "num_features": dataset.num_features,
+        },
+        "embeddings": blocks,
+        "label_rule": plan["label_rule"],
+        "coverage": {**rows.stats},
+        "target_split": {
+            "n_train_targets": int(np.unique(rows.target_index[masks["train"]]).size),
+            "n_val_targets": int(np.unique(rows.target_index[masks["val"]]).size),
+            "n_test_targets": int(np.unique(rows.target_index[masks["test"]]).size),
+            "unassigned_rows": int(masks["unassigned"].sum()),
+        },
+        "mlp": {**trained["budget"], "best_epoch": trained["best_epoch"],
+                "params": trained["params"], "feature_width": trained["feature_width"],
+                "history": trained["history"]},
+        "val": evaluate_scores(val_rows, val_scores),
+        "test": evaluate_scores(test_rows, test_scores),
+        "baselines": {},
+        "comparisons": {},
+        "notes": [
+            "primary metric = macro average precision over unseen perturbation targets",
+            "the test split is scored once, after the best epoch was chosen on validation",
+            "upstream embeddings are frozen; only the MLP is trained",
+            "target groups are disjoint across train/val/test (asserted before training)",
+        ],
+    }
+
+    if not args.no_frequency_baseline:
+        baseline = FrequencyBaseline.fit(rows, masks["train"])
+        payload["baselines"]["frequency"] = {
+            "config": baseline.as_dict(),
+            "val": evaluate_scores(val_rows, baseline.score(val_rows),
+                                   include_per_target=False),
+            "test": evaluate_scores(test_rows, baseline.score(test_rows),
+                                    include_per_target=False),
+        }
+        payload["comparisons"]["test_vs_frequency"] = compare_scores(
+            test_rows, test_scores, baseline.score(test_rows))
+        payload["notes"].append(
+            "the frequency baseline is fitted on TRAINING targets only "
+            "(cell line x response gene, two pseudo-counts of shrinkage)")
+    if "zero-target" in args.controls:
+        payload["baselines"]["zero_target_scoring"] = {
+            "test": _ablate_targets(rows, masks["test"], target_matrix, response_matrix,
+                                    model, args)}
+    if "permuted-target" in args.controls:
+        control = _permuted_control(rows, masks["test"], target_matrix, response_matrix,
+                                    model, args)
+        payload["baselines"]["permuted_target"] = {"test": control}
+        payload["comparisons"]["test_vs_permuted_target"] = {
+            "n_targets": payload["test"]["n_targets_scored"],
+            "macro_ap_candidate": payload["test"]["macro_target_ap"],
+            "macro_ap_baseline": control["macro_target_ap"],
+            "mean_delta": (None if control["macro_target_ap"] is None else
+                           payload["test"]["macro_target_ap"]
+                           - control["macro_target_ap"]),
+            "note": "gap between the correct target embedding and a permuted one",
+        }
+
+    run_dir = out_dir / run_name
+    payload["run_dir"] = str(run_dir)
+    return payload
+
+
+def _write_run(payload: dict, out_dir: Path, run_name: str, plan: dict) -> Path:
+    """Persist one run and print its headline numbers (baseline included)."""
+    run_dir = out_dir / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(run_dir / "metrics.json", payload)
+    write_json_atomic(run_dir / "config.json", {"cli": plan})
+    test_block = payload["test"]
+    print(f"[downstream] {run_name}: "
+          f"macro_target_ap={test_block['macro_target_ap']:.4f} "
+          f"(val {payload['val']['macro_target_ap']:.4f}, "
+          f"targets {test_block['n_targets_scored']}/{test_block['n_targets']}, "
+          f"positive_rate {test_block['positive_rate']:.4f})", flush=True)
+    for name, block in payload["baselines"].items():
+        value = block.get("test", block).get("macro_target_ap")
+        if value is not None:
+            print(f"[downstream]   {name}: macro_target_ap={value:.4f}", flush=True)
+    return run_dir / "metrics.json"
+
+
+def _checkpoint_for_model(model: str, frozen_from: str | None,
+                          template: str) -> Path:
+    """Stage-1 checkpoint of one model, using the run-name convention of the matrix."""
+    if not frozen_from:
+        raise ValueError("--models needs --frozen-from (the stage-1 output directory)")
+    return Path(frozen_from) / template.format(model=model) / "model.pt"
+
+
+def _matrix_summary(runs: list[dict], plan: dict) -> dict:
+    """Per-model mean ± sample std over seeds, plus the model-independent controls."""
+    import numpy as np
+
+    per_model: dict = {}
+    for entry in runs:
+        per_model.setdefault(entry["model"], []).append(entry)
+    models_block: dict = {}
+    for model in sorted(per_model):
+        values = [entry["test"]["macro_target_ap"] for entry in per_model[model]
+                  if entry["test"]["macro_target_ap"] is not None]
+        if not values:
+            continue
+        models_block[model] = {
+            "n": len(values),
+            "mean": float(np.mean(values)),
+            "std": float(np.std(values, ddof=1)) if len(values) > 1 else 0.0,
+            "min": float(np.min(values)),
+            "max": float(np.max(values)),
+            "per_seed": {str(entry["seed"]): entry["test"]["macro_target_ap"]
+                         for entry in per_model[model]},
+        }
+    frequency = None
+    for entry in runs:
+        block = (entry.get("baselines") or {}).get("frequency")
+        if block:
+            frequency = block.get("test")
+            break
+    permuted = None
+    for entry in runs:
+        block = (entry.get("baselines") or {}).get("permuted_target")
+        if block:
+            permuted = block.get("test")
+            break
+    return {
+        "created_at": utc_timestamp(),
+        "git_commit": git_commit(),
+        "metric": "macro_target_ap",
+        "dataset": runs[0]["dataset"] if runs else None,
+        "plan": {key: plan.get(key) for key in
+                 ("dataset", "target_source", "response_source", "checkpoint",
+                  "response_checkpoint", "controls", "label_rule", "budget")},
+        "models": models_block,
+        "baselines": {"frequency": frequency, "permuted_target": permuted},
+        "runs": [{"run_name": entry["run_name"], "model": entry["model"],
+                  "seed": entry["seed"], "run_dir": entry["run_dir"]} for entry in runs],
+    }
+
+
+def render_matrix_markdown(summary: dict) -> str:
+    """Human-readable matrix table: the Week-6 deliverable in one place."""
+    lines = ["# M6 downstream matrix (macro per-target AP)", "",
+             f"- created_at: {summary['created_at']}",
+             f"- git_commit: {summary['git_commit']}",
+             f"- dataset: {(summary.get('dataset') or {}).get('processed_dir')}",
+             f"- target end: {summary['plan']['target_source']} | "
+             f"response end: {summary['plan']['response_source']}",
+             "", "Means are over MLP seeds; `±` is the sample standard deviation.", "",
+             "| model | n | macro target AP (mean ± std) | per seed |",
+             "| --- | --- | --- | --- |"]
+    for model in sorted(summary["models"]):
+        entry = summary["models"][model]
+        per_seed = ", ".join(f"{seed}:{value:.4f}"
+                             for seed, value in sorted(entry["per_seed"].items()))
+        lines.append(f"| {model} | {entry['n']} | "
+                     f"{entry['mean']:.4f} ± {entry['std']:.4f} | {per_seed} |")
+    frequency = (summary["baselines"] or {}).get("frequency")
+    if frequency:
+        lines.append(f"| frequency baseline | — | "
+                     f"{frequency['macro_target_ap']:.4f} | — |")
+    permuted = (summary["baselines"] or {}).get("permuted_target")
+    if permuted:
+        lines.append(f"| permuted target | — | "
+                     f"{permuted['macro_target_ap']:.4f} | — |")
+    lines += ["", "The frequency baseline uses training targets only; the permuted row "
+                  "scores the trained MLP with the wrong target embedding."]
+    return "\n".join(lines) + "\n"
+
+
+def _with_seed(args, seed: int):
+    import copy
+
+    clone = copy.copy(args)
+    clone.seed = int(seed)
+    return clone
+
+
+def _reusable(run_dir: Path, checkpoint) -> dict | None:
+    """A finished downstream run that matches this checkpoint, or ``None``.
+
+    ``metrics.json`` is written atomically and only after the test split has been
+    scored once, so its presence plus a matching checkpoint path is enough evidence
+    to reuse it -- unlike the upstream cells, no weights are needed downstream.
+    """
+    path = Path(run_dir) / "metrics.json"
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or "test" not in payload:
+        return None
+    if payload.get("metric") != "macro_target_ap":
+        return None
+    recorded = ((payload.get("embeddings") or {}).get("target") or {}).get("path")
+    if checkpoint is not None and recorded != str(checkpoint):
+        return None
+    return payload
+
+
+def run_single(plan: dict, args, de_tables: dict, p_adj_threshold: float,
+               min_abs_log2fc, out_dir: Path, run_name: str) -> int:
+    prepared = _prepare(plan, args, de_tables, p_adj_threshold, min_abs_log2fc)
+    payload = _run_one(prepared, plan, args, out_dir, run_name,
+                       checkpoint=plan.get("checkpoint"),
+                       response_checkpoint=plan.get("response_checkpoint"))
+    path = _write_run(payload, out_dir, run_name, plan)
+    print(f"[downstream] wrote {path}")
+    return 0
+
+
+def run_matrix(plan: dict, args, de_tables: dict, p_adj_threshold: float,
+               min_abs_log2fc, out_dir: Path) -> int:
+    """Run one assignment for every ``--models`` × ``--seeds`` cell and summarise.
+
+    This is the Week-6 deliverable ("B0–B7 首轮 DE AUPRC"): the DE tables and the
+    target split are loaded **once**, and each cell only encodes its own frozen
+    embedding and trains the shared MLP. A failing cell does not abort the matrix.
+    """
+    prepared = _prepare(plan, args, de_tables, p_adj_threshold, min_abs_log2fc)
+    runs: list[dict] = []
+    failures: list[dict] = []
+    for model in args.models:
+        checkpoint = _checkpoint_for_model(model, args.frozen_from,
+                                          args.frozen_run_template)
+        response_checkpoint = (checkpoint if args.response_source == "checkpoint"
+                               else None)
+        for seed in args.seeds:
+            run_name = (f"m6_{model}_{args.target_source}_target_"
+                        f"{args.response_source}_response_seed{seed}")
+            run_dir = out_dir / run_name
+            if args.resume:
+                existing = _reusable(run_dir, checkpoint)
+                if existing is not None:
+                    print(f"[downstream] skip complete: {run_name}", flush=True)
+                    runs.append(existing)
+                    continue
+            print(f"[downstream] {model} seed {seed}", flush=True)
+            try:
+                payload = _run_one(prepared, plan, _with_seed(args, seed), out_dir,
+                                   run_name, checkpoint=checkpoint,
+                                   response_checkpoint=response_checkpoint)
+            except Exception as exc:   # one bad cell must not lose the matrix
+                failures.append({"run_name": run_name, "model": model, "seed": seed,
+                                 "error": f"{type(exc).__name__}: {exc}"})
+                print(f"[downstream] FAILED {run_name}: {exc}", flush=True)
+                continue
+            _write_run(payload, out_dir, run_name, plan)
+            runs.append(payload)
+    summary = _matrix_summary(runs, plan)
+    summary["failures"] = failures
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(out_dir / "downstream_summary.json", summary)
+    (out_dir / "downstream_summary.md").write_text(render_matrix_markdown(summary),
+                                                   encoding="utf-8")
+    print(f"[downstream] {len(runs)}/{len(runs) + len(failures)} cells done; "
+          f"summary -> {out_dir / 'downstream_summary.json'}", flush=True)
+    if failures:
+        print(f"[downstream] failures: {json.dumps(failures)}", flush=True)
+    return 0 if not failures else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dataset", required=True,
+                        help="processed dataset directory (gene order + target split)")
+    parser.add_argument("--de", nargs="+", default=None, metavar="CONTEXT=PATH",
+                        help="PIE DE parquet per cell line (or use --config)")
+    parser.add_argument("--config", default=None,
+                        help="YAML with de_tables (and optional label rule), e.g. "
+                             "configs/data.yaml")
+    parser.add_argument("--checkpoint", default=None, help="frozen upstream model.pt")
+    parser.add_argument("--response-checkpoint", default=None,
+                        help="separate checkpoint for the response end "
+                             "(default: --checkpoint)")
+    parser.add_argument("--target-source", choices=SOURCES, default="checkpoint")
+    parser.add_argument("--response-source", choices=SOURCES, default="b0")
+    parser.add_argument("--controls", nargs="*", default=["permuted-target"],
+                        choices=("zero-target", "permuted-target"),
+                        help="diagnostics scored with the trained MLP")
+    parser.add_argument("--permutations", type=int, default=3,
+                        help="target permutations averaged by the permutation control")
+    parser.add_argument("--no-frequency-baseline", action="store_true",
+                        help="skip the training-fold DE frequency baseline")
+    parser.add_argument("--epochs", type=int, default=DEFAULT_MLP["epochs"])
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_MLP["batch_size"])
+    parser.add_argument("--hidden", nargs="+", type=int,
+                        default=list(DEFAULT_MLP["hidden"]))
+    parser.add_argument("--lr", type=float, default=DEFAULT_MLP["lr"])
+    parser.add_argument("--patience", type=int, default=DEFAULT_MLP["patience"])
+    parser.add_argument("--dropout", type=float, default=DEFAULT_MLP["dropout"])
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--models", nargs="+", default=None,
+                        help="matrix mode: run these frozen models (needs --frozen-from)")
+    parser.add_argument("--seeds", nargs="+", type=int, default=None,
+                        help="matrix mode: MLP seeds (default: --seed alone)")
+    parser.add_argument("--frozen-from", default=None,
+                        help="matrix mode: stage-1 output directory holding the checkpoints")
+    parser.add_argument("--frozen-run-template", default="s1_{model}_xfer_drop00_adj_seed42",
+                        help="run-name pattern of the stage-1 cell inside --frozen-from")
+    parser.add_argument("--resume", action="store_true",
+                        help="matrix mode: skip cells whose metrics.json verifies")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--max-rows", type=int, default=None,
+                        help="cap rows per DE table (smoke runs only)")
+    parser.add_argument("--out-dir", default="runs/m6_downstream")
+    parser.add_argument("--run-name", default=None)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the plan and exit (no dataset load, no torch)")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+
+    de_tables = _parse_de(args.de) or (_de_from_config(args.config) if args.config else {})
+    label_rule = _labels_from_config(args.config)
+    p_adj_threshold = (label_rule.get("p_adj_threshold")
+                       if label_rule.get("p_adj_threshold") is not None else 0.05)
+    min_abs_log2fc = label_rule.get("min_abs_log2fc")
+    out_dir = Path(args.out_dir)
+    run_name = args.run_name or (
+        f"m6_{args.target_source}_target_{args.response_source}_response_seed{args.seed}")
+    plan = {"dataset": str(args.dataset), "de_tables": de_tables,
+            "target_source": args.target_source,
+            "response_source": args.response_source,
+            "checkpoint": args.checkpoint,
+            "response_checkpoint": args.response_checkpoint,
+            "controls": list(args.controls),
+            "frequency_baseline": not args.no_frequency_baseline,
+            "label_rule": {"p_adj_threshold": p_adj_threshold,
+                           "min_abs_log2fc": min_abs_log2fc},
+            "budget": {"epochs": args.epochs, "batch_size": args.batch_size,
+                       "hidden": args.hidden, "lr": args.lr, "patience": args.patience,
+                       "dropout": args.dropout, "seed": args.seed},
+            "device": args.device, "max_rows": args.max_rows,
+            "out_dir": str(out_dir / run_name)}
+    if args.dry_run:
+        print(json.dumps(plan, indent=2, sort_keys=True, default=str))
+        return 0
+    if not de_tables:
+        parser.error("no DE tables: pass --de CONTEXT=PATH or --config configs/data.yaml")
+    if args.models:
+        if not args.frozen_from:
+            parser.error("--models needs --frozen-from (the stage-1 output directory)")
+        if args.target_source != "checkpoint":
+            parser.error("matrix mode compares frozen checkpoints; use "
+                         "--target-source checkpoint (or drop --models)")
+        plan["models"] = list(args.models)
+        plan["seeds"] = [int(seed) for seed in (args.seeds or [args.seed])]
+        plan["frozen_from"] = args.frozen_from
+        return run_matrix(plan, args, de_tables, p_adj_threshold, min_abs_log2fc, out_dir)
+    return run_single(plan, args, de_tables, p_adj_threshold, min_abs_log2fc, out_dir,
+                      run_name)
+
+
+if __name__ == "__main__":  # pragma: no cover - CLI
+    raise SystemExit(main())
