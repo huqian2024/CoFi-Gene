@@ -127,49 +127,251 @@ def is_complete(run_dir: Path) -> bool:
     return payload.get("status") == "complete"
 
 
-def collect_metrics(out_dir: Path, cells: list[dict]) -> list[dict]:
-    """Read each finished cell's evaluation metrics into one flat table."""
+def _read_json(path: Path) -> dict | None:
+    """Parse ``path`` or return ``None`` (a truncated file must not break a stage)."""
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+#: Artifacts a finished *training* cell must have left behind.
+TRAIN_ARTIFACTS = ("model.pt", "config.json")
+
+
+def _verdict(complete: bool, reason: str, **evidence) -> dict:
+    return {"complete": bool(complete), "reason": reason, "evidence": evidence}
+
+
+def _same_float(first, second, tolerance: float = 1e-12) -> bool:
+    try:
+        return abs(float(first) - float(second)) <= tolerance
+    except (TypeError, ValueError):
+        return False
+
+
+def _check_train_cell(run_dir: Path, cell: dict, expectation: dict) -> dict:
+    """A training cell is reusable when its record and artifacts describe *it*."""
+    payload = _read_json(run_dir / "metrics.json")
+    if payload is None:
+        return _verdict(False, "missing: no parsable metrics.json")
+    status = payload.get("status")
+    if status != "complete":
+        return _verdict(False, f"incomplete: status={status!r}")
+    expected_model = expectation.get("model") or cell.get("model")
+    model = (payload.get("model") or {}).get("name")
+    if expected_model and model != expected_model:
+        return _verdict(False, f"other model: {model!r} != {expected_model!r}")
+    config = payload.get("config") or {}
+    runtime = config.get("runtime") or {}
+    data = config.get("data") or {}
+    expected_seed = expectation.get("seed", cell.get("seed"))
+    if expected_seed is not None and runtime.get("seed") is not None \
+            and int(runtime["seed"]) != int(expected_seed):
+        return _verdict(False, f"other seed: {runtime['seed']} != {expected_seed}")
+    expected_ratio = expectation.get("ratio", cell.get("ratio"))
+    if expected_ratio is not None and data.get("edge_drop_fraction") is not None \
+            and not _same_float(data["edge_drop_fraction"], expected_ratio):
+        return _verdict(False, "other edge_drop_fraction: "
+                               f"{data['edge_drop_fraction']} != {expected_ratio}")
+    dataset = payload.get("dataset") or {}
+    recorded_dir = dataset.get("processed_dir")
+    if not recorded_dir or not dataset.get("dataset_sha256"):
+        return _verdict(False, "legacy: record has no data identity (directory+sha256)")
+    expected_dir = expectation.get("dataset_dir") or data.get("processed_dir")
+    if expected_dir and Path(str(recorded_dir)) != Path(str(expected_dir)):
+        return _verdict(False, f"other dataset: {recorded_dir} != {expected_dir}")
+    missing = [name for name in TRAIN_ARTIFACTS if not (run_dir / name).exists()]
+    if missing:
+        return _verdict(False, f"missing artifact(s): {missing}")
+    audit_mode = expectation.get("audit_mode") or "strict"
+    audit = payload.get("audit")
+    if audit_mode == "off":
+        if audit is not None:
+            return _verdict(False, "record has an audit block although audit_mode=off")
+    elif not isinstance(audit, dict):
+        return _verdict(False, "legacy: record has no audit block")
+    elif audit.get("status") != "PASS":
+        return _verdict(False, f"audit status {audit.get('status')!r}")
+    return _verdict(True, "complete", model=model, dataset=str(recorded_dir),
+                    dataset_sha256=dataset.get("dataset_sha256"))
+
+
+def _check_frozen_cell(run_dir: Path, cell: dict, expectation: dict) -> dict:
+    """A frozen-evaluation cell is reusable when ``eval.json`` names *this* cell.
+
+    The evaluated dataset may legitimately differ from the training dataset (Stage
+    3 scores stage-1 weights on a hard-negative build), so only the directory is
+    compared -- never a whole-NPZ hash equality requirement.
+    """
+    payload = _read_json(run_dir / "eval.json")
+    if payload is None:
+        return _verdict(False, "missing: no parsable eval.json")
+    expected_model = expectation.get("model") or cell.get("model")
+    if expected_model and payload.get("model") != expected_model:
+        return _verdict(False, f"other model: {payload.get('model')!r} != "
+                               f"{expected_model!r}")
+    expected_split = expectation.get("split") or "test"
+    if payload.get("split") != expected_split:
+        return _verdict(False, f"other split: {payload.get('split')!r} != "
+                               f"{expected_split!r}")
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict) or not metrics:
+        return _verdict(False, "no per-channel metrics in eval.json")
+    for channel, entry in metrics.items():
+        if not isinstance(entry, dict):
+            return _verdict(False, f"channel {channel}: metrics is not an object")
+        if entry.get("status") != "N/A" and entry.get("average_precision") is None:
+            return _verdict(False, f"channel {channel}: no average_precision")
+    dataset = payload.get("dataset") or {}
+    recorded_dir = dataset.get("processed_dir")
+    if not recorded_dir:
+        return _verdict(False, "legacy: eval.json has no data identity")
+    expected_dir = expectation.get("dataset_dir")
+    if expected_dir and Path(str(recorded_dir)) != Path(str(expected_dir)):
+        return _verdict(False, f"other dataset: {recorded_dir} != {expected_dir}")
+    checkpoint = payload.get("checkpoint")
+    if not checkpoint:
+        return _verdict(False, "no checkpoint recorded")
+    if not Path(str(checkpoint)).exists():
+        return _verdict(False, f"checkpoint missing: {checkpoint}")
+    return _verdict(True, "complete", model=payload.get("model"),
+                    dataset=str(recorded_dir))
+
+
+def check_cell_completion(run_dir: Path, cell: dict | None = None,
+                          expectation: dict | None = None) -> dict:
+    """Decide whether a cell may be reused, and say *why* when it may not.
+
+    ``metrics.json`` merely saying ``status == "complete"`` is not enough: the
+    record has to belong to this cell (model, seed, ratio, dataset, split, audit
+    mode) and every artifact it names has to exist. Records written before the data
+    identity was recorded are readable but explicitly **not** reusable.
+    """
+    run_dir = Path(run_dir)
+    cell = cell or {}
+    expectation = expectation or {}
+    kind = cell.get("kind") or ("evaluate" if (run_dir / "eval.json").exists()
+                                else "train")
+    if kind == "evaluate":
+        return _check_frozen_cell(run_dir, cell, expectation)
+    return _check_train_cell(run_dir, cell, expectation)
+
+
+def is_complete(run_dir: Path, cell: dict | None = None,
+                expectation: dict | None = None) -> bool:
+    """Thin boolean wrapper around :func:`check_cell_completion`."""
+    return check_cell_completion(run_dir, cell, expectation)["complete"]
+
+
+def collect_metrics(out_dir: Path, cells: list[dict],
+                    expectation: dict | None = None) -> list[dict]:
+    """Read each cell's record and summarise whether it can be counted.
+
+    A cell that wrote something but failed verification is reported as
+    ``incomplete`` with its reason, so a summary never hides a broken cell or lets
+    it pass as a finished one.
+    """
     rows = []
     for cell in cells:
         run_dir = Path(out_dir) / cell["run_name"]
-        record_path = run_dir / "metrics.json"
         row = {key: cell.get(key) for key in ("model", "ratio", "seed", "run_name")}
+        verdict = check_cell_completion(run_dir, cell, expectation)
         if cell["kind"] == "evaluate":
-            eval_path = run_dir / "eval.json"
-            payload = (json.loads(eval_path.read_text(encoding="utf-8"))
-                       if eval_path.exists() else None)
+            payload = _read_json(run_dir / "eval.json")
             metrics = (payload or {}).get("metrics") or {}
-            row["status"] = "complete" if payload else "missing"
         else:
-            payload = (json.loads(record_path.read_text(encoding="utf-8"))
-                       if record_path.exists() else None)
+            payload = _read_json(run_dir / "metrics.json")
             metrics = (payload or {}).get("test") or {}
-            row["status"] = "complete" if (payload or {}).get("status") == "complete" \
-                else "missing"
+        if verdict["complete"]:
+            row["status"] = "complete"
+        else:
+            row["status"] = "missing" if payload is None else "incomplete"
+        row["reason"] = verdict["reason"]
+        # The dataset identity actually used by the cell (see ticket A): a summary
+        # that names one directory while the cell recorded another must be visible.
+        row["dataset_dir"] = ((payload or {}).get("dataset") or {}).get("processed_dir")
         row["channels"] = {channel: entry.get("average_precision")
-                           for channel, entry in metrics.items()}
+                           for channel, entry in metrics.items()
+                           if isinstance(entry, dict)}
         row["auroc"] = {channel: entry.get("roc_auc")
-                        for channel, entry in metrics.items()}
+                        for channel, entry in metrics.items()
+                        if isinstance(entry, dict)}
         rows.append(row)
     return rows
 
 
+def _ratio_label(ratio) -> str:
+    """Column suffix for a removal ratio (``0.5`` -> ``drop50``)."""
+    if ratio is None:
+        return "no-ratio"
+    return f"drop{int(round(float(ratio) * 100)):02d}"
+
+
+def observation_diagnostics(rows: list[dict]) -> dict:
+    """Report repeated ``(model, ratio, seed, channel)`` observations.
+
+    One cell trains once, so seeing the same key twice means two runs claim to be
+    the same observation. Averaging them would fake a replicate; the first row is
+    kept and the repeat is listed here instead.
+    """
+    seen: set[tuple] = set()
+    duplicates: list[str] = []
+    for row in rows:
+        if row["status"] != "complete":
+            continue
+        for channel, value in (row.get("channels") or {}).items():
+            if value is None:
+                continue
+            seed = row.get("seed")
+            # A row without a seed cannot be told apart from a replicate, so it is
+            # counted as its own observation instead of being dropped as a duplicate.
+            key = (row.get("model"), row.get("ratio"),
+                   seed if seed is not None else ("row", len(seen)), channel)
+            if key in seen:
+                duplicates.append(f"{key[0]}/{channel}/{_ratio_label(key[1])}/"
+                                  f"seed{seed}")
+                continue
+            seen.add(key)
+    return {"duplicate_observations": duplicates}
+
+
 def summarise(rows: list[dict]) -> dict:
-    """Group by model and report mean/std of the per-channel AP across seeds."""
+    """Group by model, channel and removal ratio; seeds are the replicates.
+
+    Stage 4 trains the same model at 0% and 50% removal, so the ratio is part of
+    the observation key: averaging across ratios would present two different
+    conditions as "replicates" of one. A stage with a single ratio keeps the plain
+    ``channel`` column (Stage 1/2/3/5 tables are unchanged).
+    """
+    ratios = {row.get("ratio") for row in rows if row["status"] == "complete"}
+    multi_ratio = len(ratios - {None}) > 1
     table: dict = {}
     for row in rows:
         if row["status"] != "complete":
             continue
-        for channel, value in row["channels"].items():
+        column = None if not multi_ratio else _ratio_label(row.get("ratio"))
+        for channel, value in (row.get("channels") or {}).items():
             if value is None:
                 continue
-            values = table.setdefault(row["model"], {}).setdefault(channel, [])
-            values.append(float(value))
+            key = channel if column is None else f"{channel}@{column}"
+            seeds = table.setdefault(row["model"], {}).setdefault(key, {})
+            seed = row.get("seed")
+            # Rows without a seed (legacy summaries) are separate observations; rows
+            # with the same seed are the same cell and must not be averaged twice.
+            sort_key = (0, int(seed)) if seed is not None else (1, len(seeds))
+            if sort_key in seeds:      # duplicate observation, reported separately
+                continue
+            seeds[sort_key] = float(value)
     summary = {}
-    for model, per_channel in table.items():
+    for model, per_key in table.items():
         summary[model] = {}
-        for channel, values in per_channel.items():
-            summary[model][channel] = {
+        for key, seeds in per_key.items():
+            values = [seeds[sort_key] for sort_key in sorted(seeds)]
+            summary[model][key] = {
                 "n": len(values),
                 "mean_ap": statistics.fmean(values),
                 "std_ap": statistics.stdev(values) if len(values) > 1 else 0.0,
@@ -183,7 +385,10 @@ def render_markdown(summary: dict, stage: int, rows: list[dict]) -> str:
     lines = [f"# M5.1 stage {stage}: {spec['title']}", "",
              f"- protocol: {spec.get('protocol')} | edge removal: {spec.get('mode')}",
              f"- cells: {len(rows)} "
-             f"({sum(1 for row in rows if row['status'] == 'complete')} complete)", ""]
+             f"({sum(1 for row in rows if row['status'] == 'complete')} complete)",
+             "- columns: `channel` unless the stage runs several removal ratios, "
+             "in which case each ratio gets its own column (`A@drop00`, `A@drop50`)",
+             ""]
     channels = sorted({channel for per_model in summary.values()
                        for channel in per_model})
     if channels:
@@ -198,21 +403,29 @@ def render_markdown(summary: dict, stage: int, rows: list[dict]) -> str:
                              f"{entry['mean_ap']:.4f} ± {entry['std_ap']:.4f} "
                              f"(n={entry['n']})")
             lines.append(f"| {model} | " + " | ".join(cells) + " |")
-    missing = [row.get("run_name") for row in rows if row["status"] != "complete"]
-    missing = [name for name in missing if name]
-    if missing:
-        lines += ["", f"Missing/incomplete cells ({len(missing)}): " + ", ".join(missing)]
+    duplicates = observation_diagnostics(rows)["duplicate_observations"]
+    if duplicates:
+        lines += ["", f"Duplicate observation keys ({len(duplicates)}): "
+                      + ", ".join(duplicates)]
+    incomplete_cells = [row for row in rows if row["status"] != "complete" and row.get("run_name")]
+    if incomplete_cells:
+        described = [f"{row['run_name']} ({row.get('reason') or 'not reuseable'})"
+                     for row in incomplete_cells]
+        lines += ["", f"Missing/incomplete cells ({len(described)}): "
+                      + ", ".join(described)]
     return "\n".join(lines) + "\n"
 
 
 def _write_summary(out_dir: Path, stage: int, rows: list[dict], settings: dict) -> dict:
+    summary = summarise(rows)
     payload = {"stage": stage, "title": STAGES[stage]["title"], "settings": settings,
-               "rows": rows, "summary": summarise(rows)}
+               "rows": rows, "summary": summary,
+               "diagnostics": observation_diagnostics(rows)}
     out_dir.mkdir(parents=True, exist_ok=True)
     name = f"stage{stage}_summary"
     (out_dir / f"{name}.json").write_text(
         json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
-    (out_dir / f"{name}.md").write_text(render_markdown(payload["summary"], stage, rows),
+    (out_dir / f"{name}.md").write_text(render_markdown(summary, stage, rows),
                                         encoding="utf-8")
     return payload
 
@@ -235,12 +448,13 @@ def _run_audit(dataset_dir: str, protocol: str, edge_removal_mode: str,
     return 0 if report["status"] == "PASS" else 1
 
 
-def _train_cell(cell: dict, args, dataset, out_dir: Path) -> None:
+def _train_cell(cell: dict, args, dataset, out_dir: Path, dataset_dir: str) -> None:
     from cofi_gene.config import load_config
     from cofi_gene.train import train_link_prediction
 
     overrides = {
-        "data": {"visibility_protocol": cell["protocol"],
+        "data": {"processed_dir": dataset_dir,
+                 "visibility_protocol": cell["protocol"],
                  "edge_removal_mode": cell["mode"],
                  "edge_drop_fraction": cell["ratio"]},
         "runtime": {"seed": cell["seed"], "out_dir": str(out_dir),
@@ -253,9 +467,11 @@ def _train_cell(cell: dict, args, dataset, out_dir: Path) -> None:
                           audit_mode=args.audit)
 
 
-def _evaluate_cell(cell: dict, args, dataset, out_dir: Path, frozen_root: Path) -> None:
+def _evaluate_cell(cell: dict, args, dataset, out_dir: Path, frozen_root: Path,
+                   dataset_dir: str) -> None:
     """Stage 3: score a frozen stage-1 checkpoint, no training."""
     from cofi_gene.evaluate import evaluate_checkpoint
+    from cofi_gene.manifest import sha256_file, write_json_atomic
 
     frozen_stage = STAGES[cell["stage"]]["frozen_from_stage"]
     frozen_name = run_name_for(frozen_stage, cell["model"], cell["ratio"], cell["seed"],
@@ -269,11 +485,12 @@ def _evaluate_cell(cell: dict, args, dataset, out_dir: Path, frozen_root: Path) 
                                  device=args.device, protocol=cell["protocol"],
                                  edge_removal_mode=cell["mode"],
                                  edge_drop_fraction=cell["ratio"])
+    npz = Path(dataset_dir) / "dataset.npz"
+    result["dataset"] = {"processed_dir": dataset_dir,
+                         "dataset_sha256": sha256_file(npz) if npz.exists() else None}
     run_dir = out_dir / cell["run_name"]
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "eval.json").write_text(
-        json.dumps(result, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8")
+    write_json_atomic(run_dir / "eval.json", result)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -317,34 +534,46 @@ def main(argv: list[str] | None = None) -> int:
 
     from cofi_gene.dataset import CoFiDataset
 
-    dataset = CoFiDataset.load(args.dataset)
+    # Resolve the dataset directory exactly once: loading, the resolved config
+    # (audit + hash) and every recorded cell must all name this same directory.
+    dataset_dir = str(args.dataset)
+    dataset = CoFiDataset.load(dataset_dir)
     frozen_root = Path(args.frozen_from or (ROOT / "runs" / "m5_1" / "stage1"))
-    settings = {"dataset": str(args.dataset), "device": args.device,
+    settings = {"dataset": dataset_dir, "device": args.device,
                 "epochs_override": args.epochs, "audit": args.audit,
                 "protocol": spec["protocol"], "edge_removal_mode": spec["mode"],
                 "ratios": sorted({cell["ratio"] for cell in cells}),
                 "seeds": sorted({cell["seed"] for cell in cells}),
                 "split": args.split}
     failures: list[dict] = []
+    expectation = {"dataset_dir": dataset_dir, "split": args.split,
+                   "audit_mode": args.audit}
     for index, cell in enumerate(cells, 1):
         run_dir = out_dir / cell["run_name"]
-        if args.resume and is_complete(run_dir):
-            print(f"[stage{args.stage}] skip complete: {cell['run_name']}", flush=True)
-            continue
+        if args.resume:
+            verdict = check_cell_completion(run_dir, cell, expectation)
+            if verdict["complete"]:
+                print(f"[stage{args.stage}] skip complete: {cell['run_name']}",
+                      flush=True)
+                continue
+            if (run_dir / "metrics.json").exists() or (run_dir / "eval.json").exists():
+                print(f"[stage{args.stage}] not reused ({verdict['reason']}): "
+                      f"{cell['run_name']}", flush=True)
         print(f"[stage{args.stage}] {index}/{len(cells)} {cell['run_name']}", flush=True)
         try:
             if cell["kind"] == "evaluate":
-                _evaluate_cell(cell, args, dataset, out_dir, frozen_root)
+                _evaluate_cell(cell, args, dataset, out_dir, frozen_root, dataset_dir)
             else:
-                _train_cell(cell, args, dataset, out_dir)
+                _train_cell(cell, args, dataset, out_dir, dataset_dir)
         except Exception as exc:  # keep going so one bad cell does not lose the stage
             failures.append({"cell": cell["run_name"],
                              "error": f"{type(exc).__name__}: {exc}"})
             print(f"[stage{args.stage}] FAILED {cell['run_name']}: {exc}", flush=True)
             if args.fail_fast:
                 break
-        _write_summary(out_dir, args.stage, collect_metrics(out_dir, cells), settings)
-    rows = collect_metrics(out_dir, cells)
+        _write_summary(out_dir, args.stage, collect_metrics(out_dir, cells, expectation),
+                       settings)
+    rows = collect_metrics(out_dir, cells, expectation)
     _write_summary(out_dir, args.stage, rows, settings)
     complete = sum(1 for row in rows if row["status"] == "complete")
     print(f"[stage{args.stage}] {complete}/{len(rows)} complete; summary -> "

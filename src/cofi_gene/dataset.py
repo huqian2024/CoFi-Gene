@@ -80,6 +80,26 @@ def _check(check_id: str, title: str, status: str, detail: str) -> dict:
     return {"id": check_id, "title": title, "status": status, "detail": detail}
 
 
+def weight_problem(weights, expected: int) -> str | None:
+    """Describe why an edge-weight array is unusable, or ``None`` when it is fine.
+
+    The size alone is not enough: a ``(E, 1)`` array has ``E`` elements but cannot be
+    indexed per edge, and a NaN/Inf weight silently poisons every normalised
+    adjacency built from it. A legitimately empty split (``E == 0``) stays valid.
+    """
+    array = np.asarray(weights)
+    if array.ndim != 1:
+        return f"must be one-dimensional, got shape {array.shape}"
+    if array.size != int(expected):
+        return f"has {array.size} values for {int(expected)} edges"
+    if array.size:
+        bad = np.flatnonzero(~np.isfinite(array))
+        if bad.size:
+            return (f"{bad.size} non-finite value(s) at position(s) "
+                    f"{bad[:3].tolist()} of {array.size}")
+    return None
+
+
 @dataclass
 class ChannelSplit:
     """One evidence channel: held-out positives, negatives, and encoder graph."""
@@ -234,12 +254,12 @@ class CoFiDataset:
                                            ("encode_edges", "encode_weights")):
                 weights = np.asarray(getattr(channel, weight_name))
                 expected = len(pairs[attribute])
-                ok = weights.size == expected
+                problem = weight_problem(weights, expected)
                 checks.append(_check(
                     f"C06[{name}].{weight_name}", f"channel {name} {weight_name} length",
-                    "PASS" if ok else "FAIL",
-                    f"{expected} weights" if ok
-                    else f"{weight_name} has {weights.size} values for {expected} edges"))
+                    "PASS" if problem is None else "FAIL",
+                    f"{expected} finite weight(s)" if problem is None
+                    else f"{weight_name} {problem}"))
         return checks
 
     def _supervision_checks(self) -> list[dict]:

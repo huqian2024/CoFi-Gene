@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .dataset import CoFiDataset
 from .manifest import git_commit, sha256_file, utc_timestamp
+from .splits import THREE_WAY
 
 __all__ = [
     "AUDIT_VERSION",
@@ -129,7 +130,12 @@ def _hash_check(dataset_dir: str | Path | None) -> list[dict]:
 
 
 def _roundtrip_check(dataset: CoFiDataset) -> list[dict]:
-    """Save/load must not change the split (guards against serialisation drift)."""
+    """Save/load must not change the split (guards against serialisation drift).
+
+    Edge weights and the downstream target split are compared too: a build whose
+    weights survive as NaN, or whose target groups come back regrouped, would pass
+    a check that only looks at the edge index arrays.
+    """
     import numpy as np
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -139,9 +145,17 @@ def _roundtrip_check(dataset: CoFiDataset) -> list[dict]:
     for name in dataset.channel_names:
         original, copy = dataset.channel(name), restored.channel(name)
         for attribute in ("train", "val", "test", "encode_edges",
+                          "train_weights", "val_weights", "test_weights",
+                          "encode_weights",
                           "neg_train", "neg_val", "neg_test"):
             if not np.array_equal(getattr(original, attribute), getattr(copy, attribute)):
                 differences.append(f"{name}.{attribute}")
+    original_targets = {split: tuple(dataset.target_splits.get(split, ()))
+                        for split in THREE_WAY}
+    restored_targets = {split: tuple(restored.target_splits.get(split, ()))
+                        for split in THREE_WAY}
+    if original_targets != restored_targets:
+        differences.append("target_splits")
     if dataset.gene_ids != restored.gene_ids or not np.array_equal(dataset.X, restored.X):
         differences.append("gene_ids/X")
     return [_check("A07-roundtrip", "save/load round-trip stability",

@@ -31,7 +31,8 @@ from .audit import summarise as audit_summarise
 from .audit import write_report as write_audit_report
 from .config import dump_config, load_config, resolved_config_hash
 from .dataset import CoFiDataset
-from .manifest import git_commit, runtime_versions, sha256_file, utc_timestamp
+from .manifest import (git_commit, runtime_versions, sha256_file, utc_timestamp,
+                        write_json_atomic)
 from .metrics import binary_summary
 from .perturbation import (EDGE_REMOVAL_MODES, apply_data_perturbations,
                            cross_view_permutation, permutation_fingerprint)
@@ -119,6 +120,21 @@ def _mean_primary(metrics: dict, key: str = "average_precision") -> float:
     return float(np.mean(values))
 
 
+def _dataset_directory(config: dict) -> str | None:
+    """Directory the run reads its arrays from, or ``None`` for in-memory callers.
+
+    ``runtime.dataset_dir`` wins when a caller sets it explicitly (it is not a
+    config-file key, so it never changes a recorded config hash); otherwise the
+    resolved ``data.processed_dir`` is the identity. Both the M5.1 audit (A06) and
+    the recorded ``dataset_sha256`` read this one value, so a batch entry point
+    cannot audit one directory and hash another.
+    """
+    runtime = config.get("runtime") or {}
+    configured = runtime.get("dataset_dir") or (config.get("data") or {}).get(
+        "processed_dir")
+    return str(configured) if configured else None
+
+
 def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None = None,
                           out_dir: str | Path | None = None,
                           evaluate_test: bool = True,
@@ -150,10 +166,10 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
         raise ValueError("audit_mode must be 'strict', 'warn' or 'off'")
     dataset.validate()
     audit_report = None
+    dataset_dir = _dataset_directory(config)
     if audit_mode != "off":
         audit_report = audit_dataset(
-            dataset, dataset_dir=runtime.get("dataset_dir")
-            or config["data"]["processed_dir"], config=config,
+            dataset, dataset_dir=dataset_dir, config=config,
             include_roundtrip=audit_roundtrip)
         if audit_mode == "strict":
             require_pass(audit_report)   # key errors must stop the run here
@@ -206,8 +222,16 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
     if getattr(model, "uses_feedback", False):
         model.set_encoding_graphs(encode_edges, encode_weights, dataset.num_nodes)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(optim_cfg["lr"]),
-                                 weight_decay=float(optim_cfg["weight_decay"]))
+    # A parameter-free model (B0 with ``feature_dim == fusion_dim``: identity plus
+    # the default dot head) has nothing to optimise, and ``torch.optim.Adam``
+    # raises on an empty parameter list. Score it once and record zero steps so a
+    # budget table cannot report this cell as "training reached the epoch cap".
+    trainable_parameters = [parameter for parameter in model.parameters()
+                            if parameter.requires_grad]
+    optimizer = None
+    if trainable_parameters:
+        optimizer = torch.optim.Adam(trainable_parameters, lr=float(optim_cfg["lr"]),
+                                     weight_decay=float(optim_cfg["weight_decay"]))
     epochs = int(optim_cfg["epochs"])
     eval_every = max(1, int(optim_cfg["eval_every"]))
     patience = int(optim_cfg["early_stop_patience"])
@@ -216,43 +240,63 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
     history: list[dict] = []
     best = {"epoch": 0, "val_ap": float("-inf"), "state": None}
     stale = 0
-    for epoch in range(1, epochs + 1):
-        model.train()
-        optimizer.zero_grad()
-        embeddings = model(x, adjacencies)
-        loss_sum = 0.0
-        for channel in model.channels:
-            part = dataset.channel(channel)
-            positives = _edge_tensor(part.train, device_obj)
-            negatives = _edge_tensor(part.neg_train, device_obj)
-            logits = torch.cat([
-                model.score_edges(embeddings[channel], positives, channel=channel),
-                model.score_edges(embeddings[channel], negatives, channel=channel)])
-            labels = torch.cat([torch.ones(positives.shape[1], device=device_obj),
-                                torch.zeros(negatives.shape[1], device=device_obj)])
-            loss_sum = loss_sum + F.binary_cross_entropy_with_logits(logits, labels)
-        loss = loss_sum / len(model.channels)
-        loss.backward()
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-        optimizer.step()
+    optimizer_steps = 0
+    # Publish the destination early: a previous attempt may have left a complete
+    # record here, and a crash from now on must not be read as "this cell is still
+    # finished" (ticket E). The artifacts are written *after* the loop, and the
+    # completion record last.
+    target_dir = Path(out_dir or runtime["out_dir"])
+    run_name = runtime.get("run_name") or (
+        f"{model_cfg['name']}_seed{seed}_{resolved_config_hash(config)}")
+    run_dir = target_dir / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(run_dir / "metrics.json",
+                      {"run_name": run_name, "status": "running",
+                       "started_at": utc_timestamp()})
 
-        record = {"epoch": epoch, "train_loss": float(loss.detach())}
-        if epoch % eval_every == 0 or epoch == epochs:
-            val_metrics = evaluate_split(model, x, adjacencies, dataset, "val")
-            record["val"] = val_metrics
-            val_ap = _mean_primary(val_metrics)
-            record["val_mean_ap"] = val_ap
-            if val_ap > best["val_ap"]:
-                best = {"epoch": epoch, "val_ap": val_ap,
-                        "state": {key: value.detach().clone()
-                                  for key, value in model.state_dict().items()}}
-                stale = 0
-            else:
-                stale += 1
-        history.append(record)
-        if stale * eval_every >= patience:
-            break
+    if optimizer is None:
+        model.eval()
+        best["val_ap"] = _mean_primary(evaluate_split(model, x, adjacencies, dataset,
+                                                     "val"))
+    else:
+        for epoch in range(1, epochs + 1):
+            model.train()
+            optimizer.zero_grad()
+            embeddings = model(x, adjacencies)
+            loss_sum = 0.0
+            for channel in model.channels:
+                part = dataset.channel(channel)
+                positives = _edge_tensor(part.train, device_obj)
+                negatives = _edge_tensor(part.neg_train, device_obj)
+                logits = torch.cat([
+                    model.score_edges(embeddings[channel], positives, channel=channel),
+                    model.score_edges(embeddings[channel], negatives, channel=channel)])
+                labels = torch.cat([torch.ones(positives.shape[1], device=device_obj),
+                                    torch.zeros(negatives.shape[1], device=device_obj)])
+                loss_sum = loss_sum + F.binary_cross_entropy_with_logits(logits, labels)
+            loss = loss_sum / len(model.channels)
+            loss.backward()
+            if grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            optimizer.step()
+            optimizer_steps = epoch
+
+            record = {"epoch": epoch, "train_loss": float(loss.detach())}
+            if epoch % eval_every == 0 or epoch == epochs:
+                val_metrics = evaluate_split(model, x, adjacencies, dataset, "val")
+                record["val"] = val_metrics
+                val_ap = _mean_primary(val_metrics)
+                record["val_mean_ap"] = val_ap
+                if val_ap > best["val_ap"]:
+                    best = {"epoch": epoch, "val_ap": val_ap,
+                            "state": {key: value.detach().clone()
+                                      for key, value in model.state_dict().items()}}
+                    stale = 0
+                else:
+                    stale += 1
+            history.append(record)
+            if stale * eval_every >= patience:
+                break
 
     if best["state"] is not None:
         model.load_state_dict(best["state"])
@@ -261,14 +305,9 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
                     if evaluate_test else None)
     active_perturbation = bool(perturbation["changed"] or misalign)
 
-    target_dir = Path(out_dir or runtime["out_dir"])
-    run_name = runtime.get("run_name") or (
-        f"{model_cfg['name']}_seed{seed}_{resolved_config_hash(config)}")
-    run_dir = target_dir / run_name
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    processed = Path(config["data"]["processed_dir"])
-    dataset_npz = processed / "dataset.npz"
+    processed = dataset_dir
+    npz_path = Path(processed) / "dataset.npz" if processed else None
+    meta_path = Path(processed) / "dataset.json" if processed else None
     record = {
         "run_name": run_name,
         "created_at": utc_timestamp(),
@@ -279,6 +318,10 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
             "name": model_cfg["name"],
             "channels": list(model.channels),
             "parameter_count": model.parameter_count(),
+            # B0 without a projection has zero; a budget table must not treat the
+            # resulting "best epoch = 0" as a saturated training budget.
+            "trainable_parameters": sum(parameter.numel()
+                                        for parameter in trainable_parameters),
             "output_dim": model.output_dim,
             "fusion_kind": model.fusion_kind,
             "edge_heads": ("per_channel" if model.channel_heads is not None
@@ -291,19 +334,30 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
                if getattr(model, "uses_feedback", False) else {}),
         },
         "dataset": {
-            "processed_dir": str(processed),
-            "dataset_sha256": sha256_file(dataset_npz) if dataset_npz.exists() else None,
+            "processed_dir": str(processed) if processed else None,
+            "dataset_sha256": (sha256_file(npz_path)
+                               if npz_path is not None and npz_path.exists() else None),
+            # node order, feature identity and target splits live in dataset.json,
+            # so its hash pins the part of the identity the NPZ bytes cannot show
+            "dataset_json_sha256": (sha256_file(meta_path)
+                                    if meta_path is not None and meta_path.exists()
+                                    else None),
             "num_nodes": dataset.num_nodes,
             "num_features": dataset.num_features,
             "meta": dataset.meta,
         },
         "best_epoch": best["epoch"],
         "best_val_mean_ap": best["val_ap"],
+        # 0 for a parameter-free model: nothing was optimised (see ticket C).
+        "optimizer_steps": optimizer_steps,
         "val": val_metrics,
         "test": test_metrics,
         "history": history,
         "notes": [
-            ("test split scored once with the best-validation checkpoint"
+            (("test split scored once with the best-validation checkpoint"
+              if optimizer_steps else
+              "no trainable parameters (e.g. B0 with feature_dim == fusion_dim and "
+              "a dot head): scored once without optimisation, 0 optimizer steps")
              if evaluate_test else
              "test split NOT scored: smoke run launched with evaluate_test=False"),
             "negatives reused from the dataset build so all models see the same draw",
@@ -332,14 +386,19 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
             f"mask_other_view={perturbation['mask_other_view']}, "
             f"misalign_cross_view={misalign}); val/test positives and the negative "
             "sample are unchanged")
-    (run_dir / "metrics.json").write_text(
-        json.dumps(record, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    # Publish order matters: every artifact the completion record names is written
+    # first, and the record itself is written last through an atomic replace. A
+    # crash therefore leaves either the "running" marker or a stale-but-consistent
+    # older record, never a "complete" claim about missing/partial files (E).
     if audit_report is not None:
         write_audit_report(audit_report, run_dir / "audit.json")
     dump_config(config, run_dir / "config.json")
+    weights_path = run_dir / "model.pt"
+    temporary_weights = run_dir / ".model.pt.tmp"
     torch.save({"state_dict": model.state_dict(), "config": config,
-                "model_name": model_cfg["name"], "seed": seed},
-               run_dir / "model.pt")
+                "model_name": model_cfg["name"], "seed": seed}, temporary_weights)
+    temporary_weights.replace(weights_path)
+    write_json_atomic(run_dir / "metrics.json", record)
     return record
 
 

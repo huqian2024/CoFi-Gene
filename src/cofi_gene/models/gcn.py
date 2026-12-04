@@ -29,13 +29,17 @@ def normalized_adjacency(edge_index, edge_weight=None, num_nodes: int | None = N
     edge_index = edge_index.long()
     if edge_index.dim() != 2 or edge_index.shape[0] != 2:
         raise ValueError("edge_index must have shape [2, E]")
+    # Every auxiliary tensor is created on the edge index's device (and in the
+    # requested dtype). A CUDA edge index concatenated with default CPU tensors
+    # would fail here instead of training, so the device is taken as given (C).
+    device = edge_index.device
     if num_nodes is None:
         num_nodes = int(edge_index.max().item()) + 1 if edge_index.numel() else 1
     row, col = edge_index[0], edge_index[1]
     if edge_weight is None:
-        base_values = torch.ones(row.numel(), dtype=dtype)
+        base_values = torch.ones(row.numel(), dtype=dtype, device=device)
     else:
-        base_values = torch.as_tensor(edge_weight, dtype=dtype).reshape(-1)
+        base_values = torch.as_tensor(edge_weight, dtype=dtype, device=device).reshape(-1)
         if base_values.numel() != row.numel():
             raise ValueError("edge_weight length must match edge_index")
     # symmetrise: every stored edge contributes (u->v) and (v->u)
@@ -43,20 +47,22 @@ def normalized_adjacency(edge_index, edge_weight=None, num_nodes: int | None = N
     col = torch.cat([col, edge_index[0]])
     values = torch.cat([base_values, base_values])
     if add_self_loops:
-        loops = torch.arange(num_nodes, dtype=torch.long)
+        loops = torch.arange(num_nodes, dtype=torch.long, device=device)
         row = torch.cat([row, loops])
         col = torch.cat([col, loops])
-        values = torch.cat([values, torch.ones(num_nodes, dtype=dtype)])
+        values = torch.cat([values, torch.ones(num_nodes, dtype=dtype, device=device)])
     indices = torch.stack([row, col])
     adjacency = torch.sparse_coo_tensor(indices, values, (num_nodes, num_nodes),
-                                        dtype=dtype, check_invariants=False).coalesce()
-    degree = torch.zeros(num_nodes, dtype=dtype)
+                                        dtype=dtype, device=device,
+                                        check_invariants=False).coalesce()
+    degree = torch.zeros(num_nodes, dtype=dtype, device=device)
     degree = degree.index_add(0, adjacency.indices()[0], adjacency.values())
     degree = degree.clamp(min=1e-12)
     norm = degree.pow(-0.5)
     scaled = adjacency.values() * norm[adjacency.indices()[0]] * norm[adjacency.indices()[1]]
     return torch.sparse_coo_tensor(adjacency.indices(), scaled, (num_nodes, num_nodes),
-                                   dtype=dtype, check_invariants=False).coalesce()
+                                   dtype=dtype, device=device,
+                                   check_invariants=False).coalesce()
 
 
 class GraphConv(nn.Module):

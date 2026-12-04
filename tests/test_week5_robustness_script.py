@@ -120,3 +120,74 @@ def test_sweep_writes_summary_and_run_directories(processed_dir, tmp_path):
             assert entry["perturbation"] is None
     markdown = (out / "week5.md").read_text(encoding="utf-8")
     assert "## AUPRC: channel A" in markdown
+
+
+# ------------------------------------------- A: one dataset identity per entry
+def _install_fake_trainer(monkeypatch, captured: list) -> None:
+    """Record the resolved config instead of training a cell."""
+    import cofi_gene.train as train_module
+
+    def fake_train(dataset, config, device=None, out_dir=None, **_kwargs):
+        processed_dir = (config.get("data") or {}).get("processed_dir")
+        captured.append({"config": config, "processed_dir": processed_dir})
+        run_name = config["runtime"]["run_name"]
+        run_dir = Path(out_dir) / run_name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "metrics.json").write_text(
+            json.dumps({"run_name": run_name,
+                        "model": {"name": config["model"]["name"]},
+                        "config": config,
+                        "dataset": {"processed_dir": processed_dir},
+                        "status": "complete",
+                        "test": {"A": {"average_precision": 0.5,
+                                       "roc_auc": 0.9}}}),
+            encoding="utf-8")
+        return {"run_name": run_name, "best_epoch": 1, "best_val_mean_ap": 0.4,
+                "test": {"A": {"average_precision": 0.5, "roc_auc": 0.9}},
+                "perturbation": None}
+
+    monkeypatch.setattr(train_module, "train_link_prediction", fake_train)
+
+
+def test_sweep_points_every_cell_at_the_dataset_it_was_given(monkeypatch,
+                                                             processed_dir, tmp_path):
+    """Outer summary, per-cell config and per-cell metrics.json must agree."""
+    captured: list = []
+    _install_fake_trainer(monkeypatch, captured)
+    out = tmp_path / "sweep"
+    code = robustness.main(["--dataset", str(processed_dir), "--models", "b1",
+                            "--ratios", "0", "--epochs", "1",
+                            "--out-dir", str(out)])
+    assert code == 0
+    assert captured[0]["config"]["data"]["processed_dir"] == str(processed_dir)
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["dataset"]["processed_dir"] == str(processed_dir)
+    cell = json.loads((out / "b1_drop00_seed42" / "metrics.json")
+                      .read_text(encoding="utf-8"))
+    assert cell["dataset"]["processed_dir"] == str(processed_dir)
+
+
+def test_sweep_ignores_a_default_dataset_holding_other_data(monkeypatch,
+                                                            processed_dir, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    decoy = tmp_path / "data" / "processed" / "synthetic_v1"
+    decoy.mkdir(parents=True)
+    (decoy / "dataset.npz").write_bytes(b"a different dataset")
+    captured: list = []
+    _install_fake_trainer(monkeypatch, captured)
+    out = tmp_path / "sweep"
+    assert robustness.main(["--dataset", str(processed_dir), "--models", "b1",
+                            "--ratios", "0", "--epochs", "1",
+                            "--out-dir", str(out)]) == 0
+    assert captured[0]["processed_dir"] == str(processed_dir)
+
+
+def test_sweep_dry_run_accepts_a_missing_dataset_and_writes_nothing(tmp_path, capsys):
+    out = tmp_path / "plan-only"
+    code = robustness.main(["--dataset", str(tmp_path / "does-not-exist"),
+                            "--models", "b1", "--ratios", "0", "0.5",
+                            "--out-dir", str(out), "--dry-run"])
+    assert code == 0
+    assert [item["edge_drop_fraction"] for item in
+            json.loads(capsys.readouterr().out)["plan"]] == [0.0, 0.5]
+    assert not out.exists()

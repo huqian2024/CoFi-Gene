@@ -130,3 +130,86 @@ def test_processed_build_audits_clean(processed_dataset):
     for channel in processed_dataset.channel_names:
         assert report["visibility"]["channels"][channel]["num_test"] > 0
 
+
+# --------------------------- G: bad weights and a stricter round-trip check
+def _with_channel(**overrides) -> CoFiDataset:
+    dataset = _dataset()
+    channel = dataset.channels["A"]
+    values = {name: getattr(channel, name) for name in
+              ("train", "val", "test", "train_weights", "val_weights", "test_weights",
+               "neg_train", "neg_val", "neg_test", "encode_edges", "encode_weights")}
+    values.update(overrides)
+    return CoFiDataset(gene_ids=dataset.gene_ids, X=dataset.X,
+                       channels={"A": ChannelSplit(**values)},
+                       target_splits=dataset.target_splits, meta=dataset.meta)
+
+
+@pytest.mark.parametrize("weights, needle", [
+    (np.array([1.0, np.nan], dtype=np.float32), "non-finite"),
+    (np.array([1.0, np.inf], dtype=np.float32), "non-finite"),
+    (np.ones((2, 1), dtype=np.float32), "one-dimensional"),
+    (np.ones(3, dtype=np.float32), "values for"),
+])
+def test_c06_rejects_bad_edge_weights(weights, needle):
+    report = audit_dataset(_with_channel(train_weights=weights))
+    assert report["status"] == "FAIL"
+    check = next(item for item in report["checks"]
+                 if item["id"] == "C06[A].train_weights")
+    assert check["status"] == "FAIL" and needle in check["detail"]
+
+
+def test_c06_accepts_a_legitimately_empty_weight_array():
+    report = audit_dataset(_with_channel(train=_edges(),
+                                         train_weights=np.zeros((0,), dtype=np.float32),
+                                         encode_edges=_edges(),
+                                         encode_weights=np.zeros((0,), dtype=np.float32)),
+                           include_roundtrip=False)
+    check = next(item for item in report["checks"]
+                 if item["id"] == "C06[A].train_weights")
+    assert check["status"] == "PASS"
+
+
+def _tamper(monkeypatch, mutate) -> None:
+    original = CoFiDataset.load
+
+    def tampered(path):
+        restored = original(path)
+        mutate(restored)
+        return restored
+
+    monkeypatch.setattr(CoFiDataset, "load", staticmethod(tampered))
+
+
+def test_roundtrip_check_notices_changed_weights(monkeypatch):
+    dataset = _dataset()
+
+    def mutate(restored):
+        channel = restored.channels["A"]
+        values = {name: getattr(channel, name) for name in
+                  ("train", "val", "test", "train_weights", "val_weights",
+                   "test_weights", "neg_train", "neg_val", "neg_test",
+                   "encode_edges", "encode_weights")}
+        values["train_weights"] = values["train_weights"] * 2
+        restored.channels["A"] = ChannelSplit(**values)
+
+    _tamper(monkeypatch, mutate)
+    report = audit_dataset(dataset, include_roundtrip=True)
+    assert "A07-roundtrip" in report["failed_ids"]
+    detail = next(item["detail"] for item in report["checks"]
+                  if item["id"] == "A07-roundtrip")
+    assert "train_weights" in detail
+
+
+def test_roundtrip_check_notices_changed_target_splits(monkeypatch):
+    dataset = _dataset()
+
+    def mutate(restored):
+        restored.target_splits = {"train": ("G2",), "val": ("G1",), "test": ("G0",)}
+
+    _tamper(monkeypatch, mutate)
+    report = audit_dataset(dataset, include_roundtrip=True)
+    assert "A07-roundtrip" in report["failed_ids"]
+    assert "target_splits" in next(item["detail"] for item in report["checks"]
+                                   if item["id"] == "A07-roundtrip")
+
+

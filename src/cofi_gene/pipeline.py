@@ -19,7 +19,8 @@ import numpy as np
 
 from .dataset import ChannelSplit, CoFiDataset
 from .features import fit_feature_reducer, load_feature_matrix, load_gene_order
-from .gene_ids import align_string_to_symbols, normalize_symbol, parse_string_protein_info
+from .gene_ids import (GENE_ID_RULE_VERSION, align_string_to_symbols, normalize_symbol,
+                       parse_string_protein_info)
 from .graph_build import (build_channel_graph, canonicalize_pairs, index_array_to_pairs,
                           overlap_stats, pairs_to_index_array)
 from .negative_sampling import (NEGATIVE_STRATEGIES, negative_pair_count,
@@ -381,6 +382,10 @@ def build_dataset(config: PipelineConfig, de_loader=None) -> tuple[CoFiDataset, 
         "channels": sorted(channels),
         "channel_columns": {name: column for name, (column, _) in columns.items()},
         "feature_reducer": "pca_svd_sign_fixed",
+        # Which symbol normalisation produced this node set (ticket B): an older
+        # build keeps its own file, so the rule change cannot rewrite past data.
+        "gene_id_rule": {"version": GENE_ID_RULE_VERSION,
+                         "version_suffix": "stripped from Ensembl stable ids only"},
         "split": split_decisions(config),
         "negative_sampling": {name: channels[name].stats["negative_sampling"]
                               for name in sorted(channels)},

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -21,6 +22,7 @@ __all__ = [
     "git_commit",
     "runtime_versions",
     "write_manifest",
+    "write_json_atomic",
     "read_manifest",
     "utc_timestamp",
 ]
@@ -94,3 +96,21 @@ def write_manifest(path: str | Path, payload: dict) -> Path:
 
 def read_manifest(path: str | Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write_json_atomic(path: str | Path, payload: dict, indent: int = 2) -> Path:
+    """Write ``payload`` through a temporary sibling and replace it atomically.
+
+    A run record is the file that says "this cell finished", so it must never be
+    observable half-written: an interrupted dump would otherwise look like a
+    corrupt-but-present record (or, worse, a complete one). The temporary file
+    lives in the same directory, so ``os.replace`` stays on one filesystem.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(
+        json.dumps(payload, indent=indent, sort_keys=True, default=str) + "\n",
+        encoding="utf-8")
+    os.replace(temporary, path)
+    return path

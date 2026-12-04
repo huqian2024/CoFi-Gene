@@ -190,10 +190,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from cofi_gene.train import train_link_prediction  # torch is imported lazily
 
-    dataset = CoFiDataset.load(args.dataset)
+    # Resolve the dataset directory exactly once: loading, the resolved config
+    # (audit + hash) and every recorded cell must all name this same directory.
+    dataset_dir = str(args.dataset)
+    dataset = CoFiDataset.load(dataset_dir)
     dataset.validate()
-    npz = Path(args.dataset) / "dataset.npz"
-    dataset_info = {"processed_dir": str(args.dataset),
+    npz = Path(dataset_dir) / "dataset.npz"
+    dataset_info = {"processed_dir": dataset_dir,
                     "sha256": sha256_file(npz) if npz.exists() else None,
                     "num_nodes": dataset.num_nodes,
                     "num_features": dataset.num_features}
@@ -206,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict] = []
     for item in plan:
         overrides: dict = {
-            "data": {"edge_drop_fraction": item["edge_drop_fraction"],
+            "data": {"processed_dir": dataset_dir,
+                     "edge_drop_fraction": item["edge_drop_fraction"],
                      "mask_other_view": bool(args.mask_other_view),
                      "misalign_cross_view": bool(args.misalign_cross_view)},
             "runtime": {"seed": int(args.seed), "out_dir": str(out_dir),

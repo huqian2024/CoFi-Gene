@@ -22,7 +22,12 @@ from .dataset import CoFiDataset
 from .metrics import binary_summary
 
 __all__ = ["load_checkpoint", "build_model_from_checkpoint", "evaluate_checkpoint",
-           "score_split"]
+           "score_split", "resolve_protocol_config", "dataset_identity"]
+
+#: Config keys that describe the *data* protocol a run was trained under. A frozen
+#: evaluation starts from these, then applies only the explicitly requested ones.
+PROTOCOL_KEYS = ("visibility_protocol", "mask_other_view", "edge_removal_mode",
+                 "edge_drop_fraction", "drop_channels", "misalign_cross_view")
 
 
 def load_checkpoint(path: str | Path, map_location: str = "cpu") -> dict:
@@ -101,16 +106,137 @@ def build_model_from_checkpoint(checkpoint: dict, feature_dim: int,
     return model, run_config
 
 
+def resolve_protocol_config(run_config: dict, *, protocol: str | None = None,
+                            edge_removal_mode: str | None = None,
+                            edge_drop_fraction: float | None = None,
+                            drop_channels=None) -> tuple[dict, dict]:
+    """The checkpoint's own data protocol, with explicit overrides laid on top.
+
+    Starting from an empty ``data`` block (the pre-fix behaviour) silently dropped
+    the removal fraction and the strict-masking protocol, so a frozen evaluation
+    scored a *different* graph than training. Here the checkpoint config is copied
+    first and only genuinely passed arguments replace it -- and an explicit ``0.0``
+    is applied, because that is the only way to ask for "no removal" on purpose.
+    """
+    data = {key: value for key, value in (run_config.get("data") or {}).items()
+            if key in PROTOCOL_KEYS}
+    applied: dict = {}
+    if protocol is not None:
+        data["visibility_protocol"] = protocol
+        # A legacy flag would now contradict the explicit protocol (and the
+        # perturbation layer refuses both), so the replacement wins.
+        data.pop("mask_other_view", None)
+        applied["visibility_protocol"] = protocol
+    if edge_removal_mode is not None:
+        data["edge_removal_mode"] = edge_removal_mode
+        applied["edge_removal_mode"] = edge_removal_mode
+    if edge_drop_fraction is not None:
+        data["edge_drop_fraction"] = float(edge_drop_fraction)
+        applied["edge_drop_fraction"] = float(edge_drop_fraction)
+    if drop_channels is not None:
+        data["drop_channels"] = list(drop_channels)
+        applied["drop_channels"] = list(drop_channels)
+    seed = int((run_config.get("runtime") or {}).get("seed", 42))
+    return {"data": data, "runtime": {"seed": seed}}, applied
+
+
+def checkpoint_protocol_notes(run_config: dict) -> dict:
+    """What the checkpoint itself recorded, and what it cannot prove.
+
+    A pre-M5.1 checkpoint has no protocol keys at all; the evaluation then falls
+    back to the defaults and must say so instead of implying it reproduced training.
+    """
+    data = run_config.get("data") or {}
+    recorded = {key: data[key] for key in PROTOCOL_KEYS if key in data}
+    unverifiable: list[str] = []
+    if "visibility_protocol" not in data:
+        if "mask_other_view" in data:
+            recorded["visibility_protocol"] = (
+                "dual_view_strict_holdout" if data["mask_other_view"]
+                else "cross_view_transfer")
+        else:
+            unverifiable.append("visibility_protocol")
+    if "edge_removal_mode" not in data:
+        unverifiable.append("edge_removal_mode")
+    if "edge_drop_fraction" not in data:
+        unverifiable.append("edge_drop_fraction")
+    return {"recorded": recorded, "unverifiable": unverifiable,
+            "seed": int((run_config.get("runtime") or {}).get("seed", 42))}
+
+
+def dataset_identity(dataset: CoFiDataset) -> dict:
+    """Hashes of the ordered nodes, features, encoder graphs and positive splits.
+
+    ``dataset_sha256`` (the NPZ bytes) cannot show node order or which pairs ended
+    up in which split, so a frozen evaluation records these per-array digests next
+    to it.
+    """
+    from .manifest import sha256_array
+
+    identity = {
+        "num_nodes": int(dataset.num_nodes),
+        "num_features": int(dataset.num_features),
+        "gene_ids_sha256": sha256_array(
+            np.asarray([str(gene) for gene in dataset.gene_ids], dtype="U")),
+        "features_sha256": sha256_array(dataset.X),
+        "channels": {},
+    }
+    for name in dataset.channel_names:
+        part = dataset.channel(name)
+        identity["channels"][name] = {
+            "num_encode_edges": int(np.asarray(part.encode_edges).shape[1]),
+            "num_train": int(np.asarray(part.train).shape[1]),
+            "num_val": int(np.asarray(part.val).shape[1]),
+            "num_test": int(np.asarray(part.test).shape[1]),
+            "encode_edges_sha256": sha256_array(part.encode_edges),
+            "encode_weights_sha256": sha256_array(part.encode_weights),
+            "train_sha256": sha256_array(part.train),
+            "val_sha256": sha256_array(part.val),
+            "test_sha256": sha256_array(part.test),
+        }
+    return identity
+
+
+def _restore_misalignment(model, run_config: dict, num_nodes: int, seed: int) -> dict:
+    """Re-register the Week 5 gene-correspondence shuffle the run trained with.
+
+    ``cross_view_perm`` is a **non-persistent** buffer, so ``load_state_dict`` cannot
+    bring it back; it is regenerated from ``(num_nodes, seed)`` exactly as the
+    trainer does. Without this, a misaligned checkpoint would be scored as if the
+    control had never been switched on.
+    """
+    from .perturbation import cross_view_permutation, permutation_fingerprint
+
+    if not bool((run_config.get("data") or {}).get("misalign_cross_view", False)):
+        return {"applied": False}
+    permutation = cross_view_permutation(num_nodes, seed)
+    model.set_cross_view_permutation(permutation)
+    return {"applied": True, "channel": model.cross_view_channel,
+            "permutation_sha256": permutation_fingerprint(permutation)}
+
+
+def _normalise_override(value):
+    """Normalise a protocol value so ``0`` and ``0.0`` (or list/tuple) compare equal."""
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    return value
+
+
 def evaluate_checkpoint(dataset: CoFiDataset, checkpoint_path: str | Path,
                         config: dict | None = None, split: str = "test",
                         device: str = "cpu", protocol: str | None = None,
                         edge_removal_mode: str | None = None,
                         edge_drop_fraction: float | None = None,
                         drop_channels=None) -> dict:
-    """Score one frozen checkpoint under the requested protocol.
+    """Score one frozen checkpoint under the protocol it was trained with.
 
-    ``config`` defaults to the config stored inside the checkpoint, which is what
-    makes the evaluation reproduce the training conditions.
+    ``config`` defaults to the config stored inside the checkpoint; the data
+    protocol is restored from that config and each explicitly passed argument is
+    applied on top (the output's ``overrides`` names them).
     """
     import torch
 
@@ -124,17 +250,19 @@ def evaluate_checkpoint(dataset: CoFiDataset, checkpoint_path: str | Path,
                                                     device=device)
     model.eval()
 
-    perturb_config = {"data": {},
-                      "runtime": {"seed": int(run_config["runtime"]["seed"])}}
-    if protocol is not None:
-        perturb_config["data"]["visibility_protocol"] = protocol
-    if edge_removal_mode is not None:
-        perturb_config["data"]["edge_removal_mode"] = edge_removal_mode
-    if edge_drop_fraction is not None:
-        perturb_config["data"]["edge_drop_fraction"] = float(edge_drop_fraction)
-    if drop_channels is not None:
-        perturb_config["data"]["drop_channels"] = list(drop_channels)
+    perturb_config, overrides = resolve_protocol_config(
+        run_config, protocol=protocol, edge_removal_mode=edge_removal_mode,
+        edge_drop_fraction=edge_drop_fraction, drop_channels=drop_channels)
+    notes = checkpoint_protocol_notes(run_config)
     prepared, perturbation = apply_data_perturbations(dataset, perturb_config)
+    misalignment = _restore_misalignment(model, run_config, prepared.num_nodes,
+                                         perturb_config["runtime"]["seed"])
+    #: Overrides that actually change the training condition (stage 3 re-states the
+    #: same protocol explicitly; that must read as "reproduces the checkpoint").
+    recorded = notes["recorded"]
+    differs = sorted(key for key, value in overrides.items()
+                     if key in recorded
+                     and _normalise_override(recorded[key]) != _normalise_override(value))
 
     x = torch.as_tensor(prepared.X, dtype=torch.float32, device=torch.device(device))
     encode_edges = {channel: torch.as_tensor(prepared.channel(channel).encode_edges,
@@ -155,9 +283,17 @@ def evaluate_checkpoint(dataset: CoFiDataset, checkpoint_path: str | Path,
         "protocol": perturbation["visibility_protocol"],
         "edge_removal_mode": perturbation["edge_removal_mode"],
         "edge_drop_fraction": perturbation["edge_drop_fraction"],
+        "drop_channels": perturbation["drop_channels"],
         "changed": perturbation["changed"],
         "perturbation": perturbation,
         "visibility": perturbation["visibility"],
+        # What was restored from the checkpoint and what was asked for explicitly.
+        "overrides": overrides,
+        "differs_from_checkpoint": differs,
+        "reproduces_checkpoint": not differs,
+        "checkpoint_config": notes,
+        "misalign_cross_view": misalignment,
+        "identity": dataset_identity(prepared),
         "metrics": metrics,
     }
 

@@ -47,7 +47,12 @@ def feedback_edge_table(model, x, channel: str, num_nodes: int,
     if edges.numel() == 0:
         raise ValueError(f"channel {channel!r} has an empty encoder graph; nothing to "
                          "report")
-    adjacency = normalized_adjacency(edges, weight, int(num_nodes))
+    # Score on the *same* adjacency the feedback forward pass uses: the model keeps
+    # the normalised training graph from set_encoding_graphs(), so rebuilding a
+    # look-alike matrix here could silently change the scores (ticket F).
+    adjacency_of = getattr(model, "encoding_adjacency", None)
+    adjacency = (adjacency_of(channel) if callable(adjacency_of)
+                 else normalized_adjacency(edges, weight, int(num_nodes)))
 
     was_training = model.training
     model.eval()
@@ -66,8 +71,13 @@ def feedback_edge_table(model, x, channel: str, num_nodes: int,
 
     source = edges[0].tolist()
     target = edges[1].tolist()
-    before = updated.new_zeros(updated.numel()) if weight is None else \
-        torch.as_tensor(weight).reshape(-1).to(updated.device)
+    # ``feedback_weights`` treats a missing weight vector as "every edge weighs 1".
+    # The report must use the model's own default, otherwise an unweighted graph
+    # would claim a full-weight change on every edge (ticket F: before=after=1).
+    if weight is None:
+        before = torch.ones(updated.numel(), dtype=updated.dtype, device=updated.device)
+    else:
+        before = torch.as_tensor(weight).reshape(-1).to(updated.device)
     rows = []
     for index, (u, v) in enumerate(zip(source, target)):
         w_before = float(before[index])

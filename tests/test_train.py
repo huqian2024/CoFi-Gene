@@ -132,3 +132,102 @@ def test_cuda_request_without_gpu_fails_loudly(processed_dir, tmp_path):
     dataset = CoFiDataset.load(processed_dir)
     with pytest.raises(RuntimeError, match="CUDA is not available"):
         train_link_prediction(dataset, config)
+
+
+# --------------------------- C: a parameter-free B0 is scored, not "trained"
+def _parameter_free_b0_config(processed_dataset, out_dir, epochs: int = 3):
+    """B0 with ``fusion_dim == feature_dim``: identity + dot head, zero parameters."""
+    return load_config(REPO / "configs" / "b0.yaml", {
+        "model": {"fusion_dim": int(processed_dataset.num_features)},
+        "optim": {"epochs": epochs, "eval_every": 1, "early_stop_patience": 2},
+        "runtime": {"device": "cpu", "out_dir": str(out_dir), "seed": 7},
+    })
+
+
+def test_parameter_free_b0_is_scored_without_constructing_an_optimizer(
+        monkeypatch, processed_dataset, tmp_path):
+    """Adam raises on an empty parameter list, so the trainer must not build it."""
+    def boom(*args, **kwargs):   # pragma: no cover - only runs when the bug returns
+        raise AssertionError("Adam must not be constructed for a parameter-free model")
+
+    monkeypatch.setattr(torch.optim, "Adam", boom)
+    config = _parameter_free_b0_config(processed_dataset, tmp_path)
+    record = train_link_prediction(processed_dataset, config)
+    assert record["model"]["parameter_count"] == 0
+    assert record["model"]["trainable_parameters"] == 0
+    assert record["optimizer_steps"] == 0          # no optimisation step was taken
+    assert record["history"] == []                 # ... so there is no loss history
+    assert record["best_epoch"] == 0               # not a budget-saturated cell
+    assert np.isfinite(record["best_val_mean_ap"])
+    assert record["test"]["A"]["n_positives"] > 0
+    assert any("without optimisation" in note for note in record["notes"])
+    run_dir = tmp_path / record["run_name"]
+    assert (run_dir / "metrics.json").exists()
+    assert (run_dir / "model.pt").exists()
+
+
+def test_parameter_free_b0_checkpoint_reloads_and_scores(processed_dataset, processed_dir,
+                                                         tmp_path):
+    from cofi_gene.evaluate import evaluate_checkpoint
+
+    config = _parameter_free_b0_config(processed_dataset, tmp_path, epochs=1)
+    record = train_link_prediction(processed_dataset, config)
+    checkpoint = tmp_path / record["run_name"] / "model.pt"
+    result = evaluate_checkpoint(processed_dataset, checkpoint, split="test")
+    assert result["model"] == "b0"
+    assert result["metrics"]["A"]["n_positives"] > 0
+    assert 0.0 <= result["metrics"]["A"]["average_precision"] <= 1.0
+
+
+# ------------------------------- E: the completion record is published last
+def test_a_crash_before_the_artifacts_leaves_no_complete_record(monkeypatch,
+                                                                processed_dataset,
+                                                                tmp_path):
+    import cofi_gene.train as train_module
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full while writing the audit")
+
+    monkeypatch.setattr(train_module, "write_audit_report", boom)
+    config = _config("b1", tmp_path, epochs=1)
+    config["runtime"]["run_name"] = "publish_order"
+    with pytest.raises(OSError, match="disk full"):
+        train_link_prediction(processed_dataset, config)
+    run_dir = tmp_path / "publish_order"
+    record = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert record["status"] == "running"        # not a false completion marker
+    assert not (run_dir / "model.pt").exists()
+
+
+def test_a_finished_run_writes_the_record_last_and_atomically(processed_dataset,
+                                                              tmp_path):
+    config = _config("b1", tmp_path, epochs=1)
+    config["runtime"]["run_name"] = "atomic_publish"
+    record = train_link_prediction(processed_dataset, config)
+    run_dir = tmp_path / "atomic_publish"
+    assert record["status"] == "complete"
+    saved = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert saved["status"] == "complete"
+    for name in ("model.pt", "config.json", "audit.json"):
+        assert (run_dir / name).exists()
+    assert not list(run_dir.glob(".*.tmp"))     # no temporary file left behind
+
+
+def test_a_crash_during_training_invalidates_an_earlier_complete_record(
+        monkeypatch, processed_dataset, tmp_path):
+    """Re-running a finished cell must first erase the old "complete" claim."""
+    config = _config("b1", tmp_path, epochs=1)
+    config["runtime"]["run_name"] = "rerun_cell"
+    assert train_link_prediction(processed_dataset, config)["status"] == "complete"
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("killed during training")
+
+    import cofi_gene.train as train_module
+
+    monkeypatch.setattr(train_module, "evaluate_split", boom)
+    with pytest.raises(RuntimeError, match="killed"):
+        train_link_prediction(processed_dataset, config)
+    record = json.loads((tmp_path / "rerun_cell" / "metrics.json")
+                        .read_text(encoding="utf-8"))
+    assert record["status"] == "running"

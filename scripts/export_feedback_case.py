@@ -57,22 +57,32 @@ def main(argv: list[str] | None = None) -> int:
 
     import torch
 
-    from cofi_gene.evaluate import build_model_from_checkpoint, load_checkpoint
+    from cofi_gene.evaluate import (build_model_from_checkpoint, load_checkpoint,
+                                    resolve_protocol_config)
     from cofi_gene.feedback_report import feedback_edge_table
+    from cofi_gene.perturbation import cross_view_permutation, permutation_fingerprint
 
     dataset = CoFiDataset.load(args.dataset)
     checkpoint = load_checkpoint(args.checkpoint, map_location=args.device)
     model, run_config = build_model_from_checkpoint(checkpoint, dataset.num_features,
                                                     device=args.device)
 
-    config = {"data": {}, "runtime": {"seed": int(run_config["runtime"]["seed"])}}
-    if args.protocol:
-        config["data"]["visibility_protocol"] = args.protocol
-    if args.edge_removal_mode:
-        config["data"]["edge_removal_mode"] = args.edge_removal_mode
-    if args.edge_drop_fraction is not None:
-        config["data"]["edge_drop_fraction"] = float(args.edge_drop_fraction)
+    # Start from the protocol the checkpoint was trained with, then apply only the
+    # explicitly requested changes (ticket F); an empty data block used to drop the
+    # removal fraction, so the exported case could describe another graph.
+    config, overrides = resolve_protocol_config(
+        run_config, protocol=args.protocol,
+        edge_removal_mode=args.edge_removal_mode,
+        edge_drop_fraction=args.edge_drop_fraction)
     prepared, perturbation = apply_data_perturbations(dataset, config)
+    misalignment = {"applied": False}
+    if bool((run_config.get("data") or {}).get("misalign_cross_view", False)):
+        # non-persistent buffer: regenerate it exactly like the trainer does
+        permutation = cross_view_permutation(prepared.num_nodes,
+                                            int(config["runtime"]["seed"]))
+        model.set_cross_view_permutation(permutation)
+        misalignment = {"applied": True, "channel": model.cross_view_channel,
+                        "permutation_sha256": permutation_fingerprint(permutation)}
 
     device = torch.device(args.device)
     x = torch.as_tensor(prepared.X, dtype=torch.float32, device=device)
@@ -99,7 +109,11 @@ def main(argv: list[str] | None = None) -> int:
                     "sha256": sha256_file(npz) if npz.exists() else None},
         "protocol": {"visibility_protocol": perturbation["visibility_protocol"],
                      "edge_removal_mode": perturbation["edge_removal_mode"],
-                     "edge_drop_fraction": perturbation["edge_drop_fraction"]},
+                     "edge_drop_fraction": perturbation["edge_drop_fraction"],
+                     "drop_channels": perturbation["drop_channels"],
+                     "restored_from_checkpoint": True,
+                     "overrides": overrides,
+                     "misalign_cross_view": misalignment},
         "case": case,
     }
     out = Path(args.out)

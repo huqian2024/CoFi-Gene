@@ -37,6 +37,63 @@ def test_normalized_adjacency_accepts_weights_and_validates_length():
         normalized_adjacency(torch.zeros(3), None, num_nodes=2)
 
 
+# ------------------------------- C: adjacency recipe, device ownership
+def test_normalized_adjacency_unit_edge_gives_a_constant_quarter_turn():
+    """Two nodes, one unit edge, self loops: all four entries are exactly 0.5."""
+    dense = normalized_adjacency(torch.tensor([[0], [1]]), None, num_nodes=2).to_dense()
+    assert torch.allclose(dense, torch.full((2, 2), 0.5))
+
+
+def test_normalized_adjacency_empty_graph_weights_and_disabled_self_loops():
+    empty = normalized_adjacency(torch.zeros((2, 0), dtype=torch.long), None, num_nodes=3)
+    assert torch.allclose(empty.to_dense(), torch.eye(3))
+    # explicit weight 4 on one edge: degree = 4 + self loop 1
+    weighted = normalized_adjacency(torch.tensor([[0], [1]]), torch.tensor([4.0]),
+                                    num_nodes=2).to_dense()
+    assert weighted[0, 1].item() == pytest.approx(4.0 / 5.0)
+    assert weighted[0, 0].item() == pytest.approx(1.0 / 5.0)
+    no_loops = normalized_adjacency(torch.tensor([[0], [1]]), None, num_nodes=2,
+                                    add_self_loops=False).to_dense()
+    assert no_loops[0, 0].item() == 0.0
+    assert no_loops[0, 1].item() == pytest.approx(1.0)
+
+
+def test_normalized_adjacency_keeps_every_tensor_on_the_edge_index_device():
+    """A CUDA edge index must not be concatenated with default (CPU) tensors."""
+    edge_index = torch.tensor([[0], [1]])
+    adjacency = normalized_adjacency(edge_index, torch.tensor([1.0]), num_nodes=2)
+    assert adjacency.device == edge_index.device
+    assert adjacency.indices().device == edge_index.device
+    assert adjacency.values().device == edge_index.device
+    numpy_case = normalized_adjacency(np.array([[0], [1]], dtype=np.int64), None,
+                                      num_nodes=2)
+    assert numpy_case.device.type == "cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_normalized_adjacency_matches_the_cpu_result_on_cuda():
+    edge_index = torch.tensor([[0, 1], [1, 2]])
+    weights = torch.tensor([1.0, 2.5])
+    cpu = normalized_adjacency(edge_index, weights, num_nodes=4).to_dense()
+    gpu = normalized_adjacency(edge_index.cuda(), weights.cuda(), num_nodes=4)
+    assert gpu.device.type == "cuda"
+    assert torch.allclose(gpu.to_dense().cpu(), cpu)
+
+
+def test_b0_without_a_projection_has_no_parameters_and_scores_a_dot_product():
+    """128 -> 128 B0 is an identity + dot head, i.e. the raw-feature baseline."""
+    model = build_model("b0", feature_dim=128, hidden_dim=128, fusion_dim=128)
+    assert model.parameter_count() == 0
+    x = torch.zeros(4, 128)
+    x[0, 0], x[1, 0], x[1, 1], x[2, 0], x[3, 1] = 2.0, 3.0, 1.0, 5.0, 7.0
+    edges = torch.tensor([[0, 1], [1, 2]])
+    scores = model.score_edges(model.encode(x, {}), edges, channel="A")
+    assert torch.allclose(scores, (x[edges[0]] * x[edges[1]]).sum(dim=-1))
+    # ... while a 16 -> 128 feature baseline still learns a projection.
+    projected = build_model("b0", feature_dim=16, hidden_dim=128, fusion_dim=128)
+    assert projected.parameter_count() == 16 * 128 + 128
+
+
 def test_gcn_layers_shape_and_gradients():
     adjacency = normalized_adjacency(torch.tensor([[0, 1], [1, 2]]), None, num_nodes=4)
     x = torch.randn(4, 5, requires_grad=True)

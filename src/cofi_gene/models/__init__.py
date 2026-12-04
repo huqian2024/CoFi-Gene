@@ -233,6 +233,18 @@ class UpstreamModel(nn.Module):
                                "set_encoding_graphs() first")
         return self._encoder_weights or {}
 
+    def encoding_adjacency(self, channel: str) -> torch.Tensor:
+        """Normalised adjacency of the masked training graph for one channel.
+
+        This is the *exact* tensor ``_feedback_pass`` encodes with, so a feedback
+        report that scores edges here reproduces the training-time input instead of
+        rebuilding a look-alike matrix (ticket F).
+        """
+        if self._base_adjacency is None:
+            raise RuntimeError("no encoding graph registered; call "
+                               "set_encoding_graphs() first")
+        return self._base_adjacency[channel]
+
     # ------------------------------------- Week 5 (M5) cross-view control
     @property
     def cross_view_permutation(self):

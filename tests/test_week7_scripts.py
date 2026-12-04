@@ -145,6 +145,54 @@ def test_make_figures_robustness_requires_two_shared_ratios(tmp_path):
         figures_cli.robustness_series(payload, channel="A")
 
 
+# ------- D: the curve averages seeds within a ratio and reads the asked metric
+def _stage4_rows():
+    return [
+        {"model": "b1", "ratio": 0.0, "seed": 42, "status": "complete",
+         "channels": {"A": 0.2}, "auroc": {"A": 0.9}},
+        {"model": "b1", "ratio": 0.0, "seed": 43, "status": "complete",
+         "channels": {"A": 0.4}, "auroc": {"A": 0.7}},
+        {"model": "b1", "ratio": 0.5, "seed": 42, "status": "complete",
+         "channels": {"A": 0.6}, "auroc": {"A": 0.8}},
+        {"model": "b1", "ratio": 0.5, "seed": 43, "status": "complete",
+         "channels": {"A": 0.8}, "auroc": {"A": 0.6}},
+    ]
+
+
+def test_robustness_series_averages_seeds_within_each_ratio():
+    xs, series, dropped = figures_cli.robustness_series(
+        {"rows": _stage4_rows()}, "average_precision", "A")
+    assert xs == [0.0, 0.5]
+    assert series[0]["label"] == "b1"
+    assert series[0]["ys"] == [pytest.approx(0.3), pytest.approx(0.7)]
+    assert series[0]["n"] == [2, 2]
+    assert dropped == []
+    # reversed input must not change the curve (the last seed used to overwrite)
+    assert figures_cli.robustness_series(
+        {"rows": list(reversed(_stage4_rows()))}, "average_precision", "A")[1] == series
+
+
+def test_robustness_series_reads_auroc_when_auroc_is_requested(tmp_path, capsys):
+    xs, series, _ = figures_cli.robustness_series({"rows": _stage4_rows()}, "roc_auc", "A")
+    assert series[0]["ys"] == [pytest.approx(0.8), pytest.approx(0.7)]
+    src = tmp_path / "rob.json"
+    src.write_text(json.dumps({"rows": _stage4_rows()}), encoding="utf-8")
+    out = tmp_path / "rob_auroc.svg"
+    assert figures_cli.main(["--kind", "robustness", "--input", str(src),
+                             "--channel", "A", "--metric", "roc_auc",
+                             "--out", str(out)]) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines()
+             if not line.startswith("[figures]")]
+    result = json.loads("\n".join(lines))
+    # AUROC values live near 0.7-0.8; drawing the AP column would start near 0.25
+    assert result["y_range"][0] > 0.5
+
+
+def test_robustness_series_rejects_an_unknown_metric():
+    with pytest.raises(ValueError, match="unsupported metric"):
+        figures_cli.robustness_series({"rows": _stage4_rows()}, "f1", "A")
+
+
 def test_make_figures_draws_the_feedback_case(tmp_path):
     case = {"channel": "A",
             "summary": {"n_up": 1, "n_down": 1},

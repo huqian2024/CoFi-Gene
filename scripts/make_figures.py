@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 from pathlib import Path
 
@@ -35,6 +36,10 @@ if str(ROOT / "src") not in sys.path:  # allow running without installation
 from cofi_gene.figures import bar_chart, graph_case, line_chart, load_json  # noqa: E402
 
 KINDS = ("upstream", "downstream", "robustness", "feedback")
+
+#: Which block of a ``run_experiments`` stage row holds each supported metric.
+#: Explicit mapping so a requested metric can never be drawn from another column.
+_METRIC_BLOCKS = {"average_precision": "channels", "roc_auc": "auroc"}
 
 
 def _as_float(value):
@@ -103,10 +108,21 @@ def robustness_series(payload: dict, metric: str = "average_precision",
     """Robustness summary -> (x values, series for line_chart, dropped ratios).
 
     Format A: ``run_robustness.py`` summary (``table[metric][channel][model][ratio]``).
-    Format B: ``run_experiments.py`` stage summary (``rows`` with model/ratio/channels).
-    Only ratios present for **every** series are kept, so no line invents a point.
+    Format B: ``run_experiments.py`` stage summary (``rows`` with model/ratio/seeds).
+
+    Stage rows are **averaged over seeds within one ratio**: a cell is identified by
+    ``(model, channel, ratio, seed)``, so reading the last row of a ratio would let
+    one seed overwrite the others. The requested ``metric`` selects its own column
+    (``channels`` = average precision, ``auroc`` = ROC AUC) instead of always drawing
+    AP under an AUROC label. Only ratios present for **every** series are kept, so no
+    line invents a point.
     """
+    if metric not in _METRIC_BLOCKS:
+        raise ValueError(f"unsupported metric {metric!r}; choose from "
+                         f"{sorted(_METRIC_BLOCKS)}")
+    block = _METRIC_BLOCKS[metric]
     per_model: dict[str, dict[float, float]] = {}
+    counts: dict[str, dict[float, int]] = {}
     if "table" in payload:
         table = payload["table"].get(metric, {}).get(channel, {})
         if not table:
@@ -115,26 +131,42 @@ def robustness_series(payload: dict, metric: str = "average_precision",
             per_model[model] = {float(ratio): float(value)
                                 for ratio, value in values.items()
                                 if value is not None}
+            counts[model] = {float(ratio): 1 for ratio in per_model[model]}
     elif "rows" in payload:
+        observations: dict[str, dict[float, dict]] = {}
         for row in payload["rows"]:
             if row.get("status") not in (None, "complete"):
                 continue
-            value = _as_float((row.get("channels") or {}).get(channel))
-            if value is None or row.get("ratio") is None:
+            if row.get("ratio") is None:
                 continue
-            per_model.setdefault(str(row["model"]), {})[float(row["ratio"])] = value
+            value = _as_float((row.get(block) or {}).get(channel))
+            if value is None:
+                continue
+            ratio = float(row["ratio"])
+            seeds = observations.setdefault(str(row["model"]), {}).setdefault(ratio, {})
+            seed = row.get("seed")
+            sort_key = (0, int(seed)) if seed is not None else (1, len(seeds))
+            if sort_key in seeds:      # one row per (model, ratio, seed)
+                continue
+            seeds[sort_key] = value
+        for model, per_ratio in observations.items():
+            per_model[model] = {ratio: statistics.fmean(seeds.values())
+                                for ratio, seeds in per_ratio.items()}
+            counts[model] = {ratio: len(seeds) for ratio, seeds in per_ratio.items()}
     else:
         raise ValueError("robustness input needs a 'table' (run_robustness) or "
                          "'rows' (run_experiments) block")
     if not per_model:
-        raise ValueError(f"no usable values for channel {channel!r}")
+        raise ValueError(f"no usable values for channel {channel!r} in metric {metric!r}")
     shared = sorted(set.intersection(*(set(values) for values in per_model.values())))
     dropped = sorted(set.union(*(set(values) for values in per_model.values()))
                      - set(shared))
     if len(shared) < 2:
         raise ValueError("fewer than two ratios are shared by every model; cannot draw "
                          "a curve without inventing points")
-    series = [{"label": model, "ys": [per_model[model][ratio] for ratio in shared]}
+    series = [{"label": model,
+               "ys": [per_model[model][ratio] for ratio in shared],
+               "n": [counts.get(model, {}).get(ratio) for ratio in shared]}
               for model in sorted(per_model)]
     return shared, series, dropped
 
@@ -187,6 +219,11 @@ def main(argv: list[str] | None = None) -> int:
         xs, series, dropped = robustness_series(payload, args.metric, channel)
         if dropped:
             print(f"[figures] dropped ratios not shared by every model: {dropped}")
+        seeds_per_point = {item["label"]: item.get("n") for item in series
+                           if item.get("n")}
+        if seeds_per_point:
+            print(f"[figures] seeds per point: "
+                  f"{json.dumps(seeds_per_point, sort_keys=True)}")
         result = line_chart(xs, series, args.out,
                             title=args.title or f"Robustness (channel {channel})",
                             xlabel="missing-edge ratio", ylabel=args.metric,

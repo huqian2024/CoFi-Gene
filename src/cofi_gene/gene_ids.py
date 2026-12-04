@@ -9,18 +9,27 @@ Policy implemented here (flagged as decision D-009 in ``docs/DECISIONS.md``,
 pending team confirmation, overridable by the caller):
 
 - Symbols are upper-cased and whitespace-stripped.
-- A trailing Ensembl version suffix (``ENSG00000141510.17``) is removed.
+- A trailing **Ensembl stable-id** version suffix (``ENSG00000141510.17``) is
+  removed. Only a whole Ensembl identifier is treated that way: a plain symbol
+  such as ``TEST.1`` or ``TEST.2`` keeps its suffix, because those are two
+  different genes and collapsing them would silently merge feature rows.
 - Placeholder strings (``nan``, ``none``, ``null``, ``-``, empty) are treated as
   missing rather than as a gene called "NAN".
 - When several STRING proteins map to the same symbol, the lexicographically
   smallest protein id wins and the collision is counted as a conflict.
+
+``GENE_ID_RULE_VERSION`` names this rule set; the pipeline records it in
+``dataset.json`` so a build can be told apart from an older one. Datasets built
+before the change keep their own identity -- nothing is rewritten in place.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 __all__ = [
+    "GENE_ID_RULE_VERSION",
     "MISSING_TOKENS",
     "normalize_symbol",
     "strip_version_suffix",
@@ -29,17 +38,35 @@ __all__ = [
     "align_string_to_symbols",
 ]
 
+#: Bumped whenever the normalisation rule changes in a way that can alter the
+#: node set of a build. ``2`` = version suffixes are stripped from Ensembl ids only.
+GENE_ID_RULE_VERSION = 2
+
 MISSING_TOKENS = frozenset({"", "-", "nan", "none", "null", "na", "n/a"})
+
+#: Ensembl stable identifier, optionally behind a STRING species prefix:
+#: ``ENS[species]<type><11 digits>`` plus an optional ``.<version>``.
+#: ``ENSG00000141510.17``, ``ENST00000269305.8``, ``ENSMUSG00000059552.5`` and
+#: ``9606.ENSP00000269305.4`` match; ``TEST.1`` does not.
+_ENSEMBL_STABLE_ID = re.compile(
+    r"^(?:\d{1,6}\.)?(?P<stable>ENS[A-Z]{0,6}[GTPE]\d{11})(?P<version>\.\d{1,6})?$",
+    re.IGNORECASE)
 
 
 def strip_version_suffix(identifier: str) -> str:
-    """``ENSG00000141510.17`` -> ``ENSG00000141510``; other ids untouched."""
+    """``ENSG00000141510.17`` -> ``ENSG00000141510``; other ids untouched.
+
+    The version is removed only when the **whole** identifier is an Ensembl
+    stable id (see :data:`_ENSEMBL_STABLE_ID`). Everything else -- a plain symbol
+    like ``TEST.1``, a STRING protein id like ``9606.ENSP00000269305`` -- is
+    returned unchanged, so two symbols that differ only in a dotted number stay
+    distinct.
+    """
     identifier = identifier.strip()
-    if "." in identifier:
-        head, _, tail = identifier.rpartition(".")
-        if head and tail.isdigit():
-            return head
-    return identifier
+    match = _ENSEMBL_STABLE_ID.match(identifier)
+    if match is None or match.group("version") is None:
+        return identifier
+    return identifier[:match.start("version")]
 
 
 def normalize_symbol(symbol: str) -> str:
