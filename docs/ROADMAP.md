@@ -1,4 +1,9 @@
 # 开发路线（以可验收 PR 为单位）
+> **当前状态入口**：里程碑的实时状态见 [`docs/STATUS.md`](STATUS.md) 顶部「任务索引」；服务器执行顺序见
+> [`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](FINAL_TRAINING_RUNBOOK_2026-12-04.md)。本文各节按日期保留原始记录，
+> 其中 "未实现 / ⛔" 的条目可能已过时（M5、M6、M7 均已在 main 实现）。
+
+
 
 | 顺序 | 代码负责人交付 | 训练/数据负责人交付 | DoD（完成判据） |
 | --- | --- | --- | --- |
@@ -74,10 +79,11 @@ CI run 41283635590（`data-and-splits` ✅ / `torch-cpu` ✅）；`pytest -q` �
 
 | 里程碑 | 代码侧 | 数据/训练侧 |
 | --- | --- | --- |
-| M4 | ✅ B6/B7 单轮边权反馈（无参数，α=0 严格退回 B5/B4）；`pytest -q` → 186 passed | ✅ 训练机 `B6/B7` 真实数据跑通（结果并入下方 B0–B7） |
-| M5 | ⛔ 缺边鲁棒性 10/30/50%、Gene ID 错位对照**未实现** | ⛔ 未开始 |
-| M6 | ⛔ 下游 DE MLP **未实现** | ⏳ PIE 标签审计完成（98.71% 目标对齐），DE 实验未跑 |
-| M7 | ⛔ 3 seed 汇总未做 | ⏳ 仅 seed 42 |
+| M4 | ✅ B6/B7 单轮边权反馈（无参数，α=0 严格退回 B5/B4） | ✅ 训练机 `B6/B7` 真实数据跑通（结果并入 `docs/ALL_MODELS_RESULTS_2026-11-19.md`） |
+| M5 | ✅ 缺边鲁棒性（`scripts/run_robustness.py`，10/30/50%）、双视图遮蔽、Gene ID 错位对照（`--misalign-cross-view`） | ⏳ 正式曲线待服务器按 runbook 第 3–4 步重跑 |
+| M6 | ✅ 下游 DE 入口（`scripts/run_downstream_de.py` + `src/cofi_gene/downstream.py`）：频率基线、置零与置换对照、三层指标、8×3 矩阵模式 | ⏳ 真实 PIE 上的矩阵待服务器执行（runbook 第 5 步） |
+| M7 | ✅ 三种子聚合（`scripts/aggregate_seeds.py`）+ 图 1a/2/3/1b（`scripts/make_figures.py`）+ 四张交付表（`scripts/make_report_tables.py`） | ⏳ Stage 5 三种子与出图待服务器执行 |
+| M5.1 | ✅ 负样本跨 split 互斥、6 类新校验（`validate()` + `inspect()`）、统一可见性协议、两种删边模式、训练前审计闸门、困难负样本、非神经网络基线、Stage 0–5 实验矩阵；`426 passed, 1 skipped` | ⏳ 需用 `real_v1_1` 重训 Stage 0–5，并由服务器回传审计与阶段汇总 |
 
 证据：`docs/ALL_MODELS_RESULTS_2026-11-19.md`（B0–B7 全表）、`docs/FIRST_ROUND_RESULTS.md`（B0–B5）；
 真实数据 = STRING v12.0 人类 9606（A experimental≥400 / B coexpression≥150，18,002 节点、144,071 / 871,260 边、重合 42,035）+ PIE；

@@ -1,4 +1,10 @@
 # 队友交接说明（2026-11-22 更新：Week 5 / M5 同步任务）
+> **2026-12-04 说明**：本文是 2026-11-22 的快照（当时定位为「Week 5 同步任务」）。此后 M5.1、Week 7 与 M6 下游
+> 均已并入 `main`；当前状态看 [`docs/STATUS.md`](STATUS.md)，服务器执行顺序看
+> [`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](FINAL_TRAINING_RUNBOOK_2026-12-04.md)。
+> 文中 `218 passed` 等数字属于当日记录，当前应为 `426 passed, 1 skipped`。
+
+
 
 > 面向：负责数据与生物学解释、以及 GPU 服务器训练的同学。
 > 仓库：https://github.com/huqian2024/CoFi-Gene ｜ 分支：**`main`**（已含 Week 2 – Week 5；代码基线 `f1c95c1`）

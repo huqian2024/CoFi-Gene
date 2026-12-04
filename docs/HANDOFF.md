@@ -1,4 +1,9 @@
 # 新对话 / 本地 Agent 交接协议
+> **2026-12-04 说明**：本文的"已实现/未验证"清单是 2026-11-15 的快照（当时只到 B0–B5、147 个测试）。
+> 现在 B0–B7、M5/M5.1、Week 7 与 M6 下游均已实现；当前状态见 [`docs/STATUS.md`](STATUS.md)，
+> 服务器执行顺序见 [`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](FINAL_TRAINING_RUNBOOK_2026-12-04.md)。
+
+
 
 ## 从新对话开始（可复制提示词）
 

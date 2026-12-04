@@ -67,7 +67,7 @@ git log --oneline -1                     # 记下 commit sha，回报时需要
 ```bash
 git status -sb                 # 必须没有未提交改动
 git log --oneline -3
-python -m pytest -q            # 期望 338 passed（缺 torch 时部分用例自动 skip）
+python -m pytest -q            # 期望 426 passed, 1 skipped（缺 torch/CUDA 时相关用例自动 skip）
 ```
 
 **保护已有结果**：不要 `git reset --hard`、不要 `git clean -fdx`、不要在 `runs/` 或
@@ -91,7 +91,7 @@ python -m pip install torch --index-url https://download.pytorch.org/whl/cu121
 
 python scripts/check_environment.py                    # 打印 python/torch/CUDA 与 tensor 冒烟
 # 注意：--strict 还要求 PyG；本仓库上游不需要 PyG，不要用 --strict 作为门槛
-python -m pytest -q                                    # 确认 338 passed
+python -m pytest -q                                    # 确认 426 passed, 1 skipped
 ```
 
 环境信息回报清单：`python -V`、`torch.__version__`、`torch.version.cuda`、GPU 型号与显存、
@@ -201,7 +201,9 @@ python scripts/run_experiments.py --stage 1 --dataset data/processed/real_v1_1 \
 
 - 8 格：`s1_<model>_xfer_drop00_adj_seed42`，每格 = 一次完整训练；
 - 用途：修复后的基础表现，并检查历史 M5 结论是否仍成立；
-- `--resume` 可中断后继续（只跳过 `status=complete` 的格子）。
+- `--resume` 可中断后继续，但只在**记录可核验**时跳过该格：`status=complete`、模型/种子/比例、
+  数据目录与 `dataset_sha256`、`model.pt` + `config.json` 存在、且 `audit.status=PASS`。
+  看到 `not reused (<原因>)` 说明这一格会重跑（不是错误）；旧版本留下的记录缺数据身份时一律重跑。
 
 ### Stage 2：严格遮蔽诊断（B1/B2/B4/B5，Protocol B，0% 删边）
 
@@ -335,7 +337,7 @@ GPU 型号与显存峰值（若已有记录机制；没有就写"未记录"，�
 | CUDA OOM | batch/图规模 + 双图注意力 | 降低同卡并发（一格一卡），或换更大显存卡；**不要**为省显存改模型维度 |
 | loss 变成 `nan` | 学习率/边权异常 | 记录该格 config 与日志回报；不要自行调 lr 后继续同一阶段 |
 | `could not draw ... negatives` / `lower negatives_ratio` | 该图非边不足（负样本比例过高） | 回报；在 `configs/data.yaml` 里降低 `negatives_ratio` 重新构建（需团队确认） |
-| 训练中途被中断 | 抢占/超时 | 用同样的命令加 `--resume` 续跑；已 `complete` 的格子会被跳过 |
+| 训练中途被中断 | 抢占/超时 | 用同样的命令加 `--resume` 续跑；记录可核验的格子会被跳过，其余打印 `not reused (原因)` 后重跑 |
 | 输出目录冲突 | 重复使用同一 `--out-dir` 且没加 `--resume` | 会覆盖同名 run；请为每个阶段固定一个目录，或先改名备份 |
 | 汇总里出现 `missing` 格子 | 该格失败或未跑 | 用 `--only-models <m>` 单格重跑，再看 `stage<N>_summary.json` |
 | `--misalign-cross-view` 报错 | 只支持 B3–B7 | 该控制只对跨图模型有意义，B0–B2 不要加 |

@@ -4,6 +4,12 @@
 > [`docs/M5_1_SERVER_TRAINING_GUIDE.md`](docs/M5_1_SERVER_TRAINING_GUIDE.md) 为准（新数据版本 `real_v1_1`、
 > 数据审计闸门、Stage 0–5 命令、结果回传清单）。本文件保留为历史交接记录，其中的数据细节仍有效，
 > 但"直接跑 B0–B7"的流程**缺少负样本互斥修复后的审计步骤**，不要照旧执行。
+> **2026-12-04 补充**：服务器端的完整执行顺序见
+> [`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md)（数据审计 → Stage 1–5 →
+> 聚合出图 → 下游 M6 → 四张交付表）。本文中"下游 DE MLP 未实现"的说法已过时：
+> `scripts/run_downstream_de.py` 已在 main（设计与对照见
+> [`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`](docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md)）。
+
 
 
 > **面向**：负责真实 STRING / PIE 数据接入与 RTX 5090 训练的同学。
@@ -21,7 +27,7 @@
 | 数据管线（STRING 双通道、ID 对齐、划分、负样本、manifest） | ✅ 已实现，`218 passed` | ✅ 训练机已构建 `data/processed/real_v1`：18,002 基因；A 144,071 边 / B 871,260 边，重合 42,035 |
 | B0–B7 | ✅ 全部实现（B6/B7 = 单轮边权反馈） | ✅ seed 42 首轮跑完（RTX 4090），见 `docs/ALL_MODELS_RESULTS_2026-11-19.md` |
 | **Week 5 / M5**：缺边鲁棒性 10/30/50%、双视图遮蔽、Gene ID 错位对照 | ✅ 代码 + 协议（`scripts/run_robustness.py`，见 §4.5） | ❌ **待你执行 —— 这是你本轮的主任务** |
-| 下游 DE MLP | ⛔ 未实现（M6） | — |
+| 下游 DE MLP | ✅ 已实现（2026-12-04）：`scripts/run_downstream_de.py` + `src/cofi_gene/downstream.py`（频率基线/置零/置换对照、三层指标） | ⏳ 真实数据上的 8×3 矩阵待服务器执行 |
 | RTX 5090 | — | ❌ 仍未验证（首轮跑在 4090） |
 
 ### 0.1 本轮只有三件事，按顺序做
@@ -475,7 +481,7 @@ CLI 结束时也会打印一行摘要：
 | 断点续训 | **TODO**：`model.pt` 只存最终 best state，无 optimizer/epoch 状态 | 中断需从头跑 | 单次跑完并保留日志 |
 | 缺边鲁棒性（10/30/50%） | ✅ 已实现（Week 5 / M5，D-024）：`python scripts/run_robustness.py` 与 `--edge-drop-fraction` | 可按协议出曲线 | 见 §4.5；每个比例 = 一次完整训练，评估集固定 |
 | Gene ID 错位对照 | ✅ 已实现（Week 5 / M5，D-026）：`--misalign-cross-view`，仅 b3–b7 | 可做跨图互补性验证 | 见 §4.5；记录 `permutation_sha256` |
-| 下游 DE MLP（冻结 embedding） | **BLOCKED**（M6）：未实现；只有库接口 `model.encode()` / `fusion_representations()` | 暂无 AUPRC 下游指标 | 上游可先跑；下游等 M6 |
+| 下游 DE MLP（冻结 embedding） | ✅ 已实现（`scripts/run_downstream_de.py`，含 `--models/--seeds` 矩阵与频率/置零/置换对照） | 主指标 = 未见扰动目标的每目标 macro AP | 见 `docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md` |
 | B6 / B7（Graph Feedback） | ✅ 已实现（Week 4，D-022） | 每步两次编码，约 2× 前向成本 | 直接用 `configs/b6.yaml` / `configs/b7.yaml` |
 | `optim.negatives_ratio` 生效 | **已知缺陷**（W2-1）：只被校验，训练负样本来自数据集构建期 | 改该键**没有任何效果** | 要改负样本比例必须重建数据集（`--negatives-ratio`） |
 | 真实规模下的内存 | **未验证**：合成数据仅 60 节点；真实 3–5k 节点的邻接/边张量未实测 | 可能出现内存或显存瓶颈 | 先用冒烟构建估规模，再正式跑 |
