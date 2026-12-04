@@ -1,8 +1,159 @@
 # 项目状态（每次合并 PR 后更新）
 
-最后更新：2026-11-28（**Week 7 代码侧完成**：预算锁定 D-033、三种子聚合与三类图工具链，`338 passed`；正式训练与出图待服务器执行）。
-阶段：**Week 7 工具链就绪（聚合/出图/反馈案例）；Stage 5 三种子、图 2/3 数据待 `real_v1_1` 实跑；图 1 下游待 M6 入库**
-详细报告：[`docs/M6_THREE_SEED_ANALYSIS_2026-11-26.md`](M6_THREE_SEED_ANALYSIS_2026-11-26.md)（M6 三种子 + 逐目标）｜[`docs/M6_DOWNSTREAM_RESULTS_2026-11-26.md`](M6_DOWNSTREAM_RESULTS_2026-11-26.md)（M6 首轮）｜[`docs/M5_ROBUSTNESS_RESULTS_2026-11-25.md`](M5_ROBUSTNESS_RESULTS_2026-11-25.md)（M5）｜[`docs/ALL_MODELS_RESULTS_2026-11-19.md`](ALL_MODELS_RESULTS_2026-11-19.md)（B0–B7 上游全表）｜[`docs/FIRST_ROUND_RESULTS.md`](FIRST_ROUND_RESULTS.md)（B0–B5 首轮）｜[`docs/WEEK5_IMPLEMENTATION_REPORT.md`](WEEK5_IMPLEMENTATION_REPORT.md)（M5 代码侧）｜[`docs/WEEK4_IMPLEMENTATION_REPORT.md`](WEEK4_IMPLEMENTATION_REPORT.md)（Week 3 见 `WEEK3_IMPLEMENTATION_REPORT.md`）
+最后更新：2026-12-04（**M5.2 本地工程修复 A–H 完成**：`pytest -q` → `426 passed, 1 skipped`，CPU 无 CUDA；
+服务器 11-30 / 12-02 / 12-03 的报告已登记到下方索引，但其**源码与产物仍未入库**）。
+
+阶段：M5.1 代码与协议在 main；Week 7 工具链在 main；服务器已用修复后权重跑完 48 次上游训练、8 次冻结评估、
+一轮下游复测与三组附加实验（CollecTRI 一跳/两跳、三图交互），**这些结果的脚本不在本仓库**。
+
+## 任务索引（唯一入口：结论来自哪份报告、哪个提交、哪个入口）
+
+| # | 任务 | 日期 | 报告 | 代码提交 / 分支 | main 入口（相对路径均存在） | 产物归属 | 本地验证 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | B0–B7 上游首轮（seed 42） | 2026-11-19 | [`docs/ALL_MODELS_RESULTS_2026-11-19.md`](ALL_MODELS_RESULTS_2026-11-19.md) | 服务器首轮，提交未入库 | `python -m cofi_gene.train --config configs/b3.yaml` | 服务器 `runs/` | 未复算；仅管线用例通过 |
+| 2 | M5.1 评估审计与协议修复 | 2026-11-28 | [`docs/M5_1_EVALUATION_AUDIT.md`](M5_1_EVALUATION_AUDIT.md) | main `c58b69c` | `scripts/run_experiments.py --stage 0/1/2` | `runs/m5_1/stage*/` | 合成数据 Stage 0/1/3 用例 |
+| 3 | Week 7 聚合与三类图工具链 | 2026-11-28 | [`docs/WEEK7_IMPLEMENTATION_REPORT.md`](WEEK7_IMPLEMENTATION_REPORT.md) | main | `scripts/aggregate_seeds.py`、`scripts/make_figures.py`、`scripts/export_feedback_case.py` | `runs/week7/`、`figures/week7/` | 合成数据 6 格冒烟 |
+| 4 | 真实数据重跑（审计 + 48 格 + 3 种子） | 2026-11-30 | [`docs/M5_1_WEEK7_REAL_RESULTS_2026-11-30.md`](M5_1_WEEK7_REAL_RESULTS_2026-11-30.md) | 服务器 `e3d4de3d4691b855c83d98f81ada8d80f5c6e048`（**未入库**，远端 `not our ref`） | `scripts/run_experiments.py`、`scripts/export_feedback_case.py` | 服务器 `/home/haoyang/CoFi-Gene-week7/runs/nov30/` | 未复算（本机无 `real_v1_1`） |
+| 5 | 下游表示角色对照（6 种分配 + B2/B5） | 2026-11-30 | [`docs/M6_ROLE_EXPERIMENT_2026-11-30.md`](M6_ROLE_EXPERIMENT_2026-11-30.md) | 服务器提交（**未入库**） | **main 现有自研入口**：`scripts/run_downstream_de.py`（不等同服务器实现）；服务器脚本 `codex/m6-downstream` 仍未入库 | 服务器 `runs/nov30/role_experiment/` | main 入口：合成数据用例 + 端到端冒烟；**服务器数字未复算** |
+| 6 | CollecTRI 一跳有向边 | 2026-12-02 | [`docs/M6_COLLECTRI_DIRECT_EDGE_2026-12-02.md`](M6_COLLECTRI_DIRECT_EDGE_2026-12-02.md) | 服务器（**未入库**） | **不在 main**：`collectri_probe.py` 缺失 | 服务器 `runs/collectri_20261202/` | 未复算 |
+| 7 | CollecTRI 两跳路径 | 2026-12-02 | [`docs/M6_COLLECTRI_TWO_HOP_2026-12-02.md`](M6_COLLECTRI_TWO_HOP_2026-12-02.md) | 服务器（**未入库**） | **不在 main** | 服务器 `runs/collectri_20261202/` | 未复算 |
+| 8 | 三图交互（A/B + CollecTRI）探索 | 2026-12-03 | [`docs/M6_ABC_MULTIVIEW_RESULTS_2026-12-03.md`](M6_ABC_MULTIVIEW_RESULTS_2026-12-03.md) | 服务器（**未入库**） | **不在 main**：三图模型不属于 B0–B7 范围 | 服务器 `runs/abc_20261202/` | 未复算 |
+| 9 | M5.2 本地工程修复（A–H 工单） | 2026-12-04 | [`docs/CoFi-Gene-local-agent-guide.md`](CoFi-Gene-local-agent-guide.md) | 本次工作区（未提交前） | `scripts/run_experiments.py`、`scripts/run_robustness.py`、`scripts/make_figures.py`、`src/cofi_gene/{train,evaluate,gene_ids,dataset,audit,aggregate,feedback_report}.py`、`src/cofi_gene/models/{__init__,gcn}.py` | — | `python -m pytest -q` → **426 passed, 1 skipped**（CUDA 用例 skip） |
+| 10 | M6 下游入口（主指标 + 三个对照） | 2026-12-04 | [`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`](M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md) | 本次工作区（未提交前） | `scripts/run_downstream_de.py`、`src/cofi_gene/downstream.py` | `runs/m6_downstream/<run_name>/` | **合成数据 1–2 epoch + 18 个用例**；真实数据待 `real_v1_1`/PIE |
+| 11 | Week 6 下游矩阵 + Week 8 交付表格 | 2026-12-04 | 本文 §「Week 6 / Week 8 补齐」 | 本次工作区（未提交前） | `scripts/run_downstream_de.py --models/--seeds`（矩阵模式）、`scripts/make_report_tables.py` | `runs/m6/<matrix>/downstream_summary.json`、`runs/report/tables/` | 合成数据 2×2 矩阵 + 四张表端到端；`tests/test_downstream.py`、`tests/test_week8_report_tables.py` |
+
+**上机执行入口**：[`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](FINAL_TRAINING_RUNBOOK_2026-12-04.md) 是服务器端
+一次跑完「数据审计 → Stage 1/2/3/4/5 → 聚合与三类图 → 下游 M6」的顺序表（含判据与故障处理）；
+细节命令仍以 `docs/M5_1_SERVER_TRAINING_GUIDE.md` 与 `docs/WEEK7_SERVER_TRAINING_GUIDE.md` 为准。
+
+**索引的两条读法**
+
+- 第 4–8 行属于「**服务器已有报告，源码待取得**」：本仓库只能引用它们报告的数字，不能重跑；第 6/7/8 行连入口都没有，
+  不能把论文式结果表反向拼装成 main 的实现。第 5 行现在有 **main 自研入口**（第 10 行的 `run_downstream_de.py`），
+  但它与服务器 `codex/m6-downstream` 不是同一份代码，两边数字不可互换，必须重跑才能对齐。
+- 第 9/10 行是工程与入口开发，**没有新增模型**：B0–B7 范围不变，合成用例只作代码证据，不代表真实数据结论。
+
+## 当前事实与容易读错的点（2026-12-04）
+
+- **报告已完成的运行，不等于 main 上待运行的格子。** 11-30 报告记载服务器完成了数据审计、48 次上游训练、8 次冻结评估，
+  并在修正权重上复测了一轮下游；12-03 报告使用**一个上游种子 × 三个下游 MLP 种子**。这些运行都发生在服务器，脚本未入库。
+- **主指标与重复层级要一起读。** 三图交互相对双图交互的「每目标 AP」均值差约 **+0.0004**，三个配对种子方向不一致；
+  三图交互相对三图独立三个种子都下降（约 −0.0016）。历史 DE 频率基线（0.3239 / 0.3134）仍高于所有神经模型的目标端表示。
+- **上游三种子（nov30）**：A 通道 B1 最高 0.9613±0.0005，B 通道 B2 0.9669±0.0011；B5−B4、B6−B5、B7−B4 的 A/B 差都出现方向翻转，
+  预算饱和 **16/24**。困难负样本下 B1/B2 各降 0.0799/0.0904，说明旧高分主要来自候选集难度。
+- **B4–B7 的主分支实现与服务器实现仍不相同**：main 的 `_fuse` 对两个通道返回同一融合向量，服务器保留了来源特异表示。
+  模型编号相同不足以证明实现或 checkpoint 可互换，涉及 B4–B7 的移植需单独评审。
+- **本机验证边界**：CPU + 合成数据，无 CUDA、无 `real_v1_1`、无 PIE parquet；CUDA 相关用例记为 skip。
+
+## M5.2 本地工程修复（2026-12-04，工单 A–H；无训练、无新模型）
+
+工单来源 [`docs/CoFi-Gene-local-agent-guide.md`](CoFi-Gene-local-agent-guide.md)。每项都先写一个在修复前失败的回归测试，
+再改实现；决策记录见 `docs/DECISIONS.md` D-036～D-042。
+
+| 工单 | 修复前（可复现的症状） | 修复后 | 回归用例 |
+| --- | --- | --- | --- |
+| A 批量入口的数据身份 | `run_experiments.py` / `run_robustness.py` 的覆盖项漏了 `data.processed_dir`：数据用 `--dataset`，审计与 `dataset_sha256` 却指向 `data/processed/synthetic_v1`；默认目录缺失时正确输入被 A06 判 FAIL | 每个入口只解析一次目录，加载/resolved config/A06 哈希/记录都用同一值；`metrics.json.dataset` 另记 `dataset_json_sha256`；纯内存调用方 `processed_dir=None` | `test_stage_entry_audits_and_hashes_the_dataset_it_was_given`、`test_stage_entry_ignores_a_default_dataset_holding_other_data`、`test_sweep_points_every_cell_at_the_dataset_it_was_given`、`test_sweep_ignores_a_default_dataset_holding_other_data`、两个 `..._dry_run_accepts_a_missing_dataset...` |
+| B 基因标识归一化 | `strip_version_suffix` 对任意 `.<数字>` 结尾截断：`TEST.1`、`TEST.2` 都变成 `TEST`，特征行与节点不再一一对应 | 只在**整个标识**是 Ensembl stable ID 时去版本；规则版本 `GENE_ID_RULE_VERSION=2` 写入 `dataset.json.meta.gene_id_rule`；已生成数据集不重写 | `test_only_ensembl_stable_id_versions_are_stripped`、`test_plain_symbols_with_a_dot_number_stay_distinct`、`test_feature_rows_differing_only_by_a_dot_suffix_are_kept_in_order`、`test_feature_rows_that_still_collapse_are_rejected`、`test_processed_build_records_the_gene_id_rule_version` |
+| C 无参数 B0 与邻接设备 | 128→128 B0（identity + 无参 `dot` head）仍构造 Adam → `ValueError: optimizer got an empty parameter list`，真实数据 B0 跑不起来；`normalized_adjacency` 的辅助张量缺 device | 无可训练参数时直接评分并记 `trainable_parameters=0 / optimizer_steps=0 / best_epoch=0`（不算预算触顶）；辅助张量以边索引 device 为准 | `test_parameter_free_b0_is_scored_without_constructing_an_optimizer`、`test_parameter_free_b0_checkpoint_reloads_and_scores`、`test_normalized_adjacency_*`（含 CUDA 对比，本机 skip） |
+| D 阶段汇总与鲁棒性图 | 按模型/通道求均值：Stage 4 的 0% 与 50% 被并成 `n=4, mean=0.5`；图上同一模型同一比例被最后一个种子覆盖，请求 AUROC 时读到 AP 列 | 观测键 `(model, channel, ratio, seed)`，多比例分列（`A@drop50`）；折线按比例对种子取均值、按指标读对应列，未知指标写 SVG 前报错，重复键给诊断 | `test_stage_summary_keeps_ratios_apart_and_averages_only_seeds`、`test_single_ratio_stage_keeps_one_column_per_channel`、`test_duplicate_observation_keys_are_reported_not_averaged`、`test_robustness_series_averages_seeds_within_each_ratio`、`test_robustness_series_reads_auroc_when_auroc_is_requested`、`test_robustness_series_rejects_an_unknown_metric` |
+| E 续跑与中断恢复 | 只看 `metrics.json`（Stage 3 只写 `eval.json`）；`{"status":"complete"}` 单字段即算完成；训练先写完成标记再写产物，中途崩溃留假完成 | 训练格/冻结格分别核验模型、种子、比例、数据身份、产物与 `audit_mode`；产物写完后再原子替换完成记录；旧记录标 `legacy` 不复用，摘要列出原因 | `test_completion_needs_a_verifiable_record_not_only_a_status_field`、`test_completion_rejects_another_dataset_split_or_model`、`test_completion_checks_the_audit_gate`、`test_frozen_cell_needs_a_valid_eval_json_with_the_right_split`、`test_resume_retries_a_cell_that_crashed_after_the_marker`、`test_resume_skips_a_verified_cell_and_reports_a_legacy_one`、`test_a_crash_before_the_artifacts_leaves_no_complete_record`、`test_a_finished_run_writes_the_record_last_and_atomically` |
+| F 冻结评估与反馈案例 | `evaluate.py` / `export_feedback_case.py` 从空 data 块重建扰动（删边比例、遮蔽协议全丢），且 `eval()` 在错误图上评分；未加权图导出 `before=0, after=1` 的伪变化 | 从 checkpoint 的 data 配置出发叠加显式覆盖（显式 `0.0` 生效、遗留 `mask_other_view` 被清），按 `(num_nodes, seed)` 复原错位置换并输出指纹，记录协议/删边通道/覆盖项/`reproduces_checkpoint`/逐数组身份；反馈 `before` 用模型缺省语义并共用前向邻接 | `tests/test_m5_1_evaluate.py`（8 个）、`test_feedback_report_uses_unit_default_weights_for_an_unweighted_graph`、`test_feedback_report_scores_on_the_same_adjacency_as_the_forward_pass` |
+| G 审计与聚合边界 | C06 只比 `weights.size`：NaN/Inf 或 `(E,1)` 通过；A07 往返不查权重与目标划分；异比例/异负采样/异错位能汇进同一均值且 `blocking=False` | 权重查一维/长度/有限性（空数组合法）；A07 加四类权重与 `target_splits`；`aggregate()` 按条件分组，跨条件不出合并均值并给 `conditions`/`unknown_fields` | `test_c06_rejects_bad_edge_weights`、`test_c06_accepts_a_legitimately_empty_weight_array`、`test_roundtrip_check_notices_changed_weights`、`test_roundtrip_check_notices_changed_target_splits`、`test_mixed_edge_drop_fractions_withhold_the_pooled_mean`、`test_a_legitimate_multi_ratio_stage_reports_each_point`、`test_misalignment_and_negative_strategy_are_part_of_the_condition`、`test_legacy_records_report_their_unknown_fields` |
+| H 主分支与服务器证据对齐 | 首页把已完成（服务器）的运行与 main 待运行格子混读；5 份新报告没有入口 | 顶部任务索引（任务/日期/报告/提交/main 入口/产物归属/本地验证）+「服务器已有报告，源码待取得」标记；文档用例校验链接与路径真实存在 | `tests/test_status_index.py`（6 个） |
+
+**本轮验证（本机 CPU，无 CUDA / 无 `real_v1_1` / 无 PIE parquet）**
+
+```
+python -m compileall -q src scripts                                  # OK
+python -m pytest -q                                                  # 426 passed, 1 skipped
+python scripts/make_synthetic_dataset.py --raw ... --processed ...    # 写出合成数据集
+python scripts/audit_dataset.py --dataset ... --out ...               # status=PASS, 44 checks, 0 warning
+python scripts/run_experiments.py --stage 5 ... --dry-run             # 只打印计划，不建目录
+```
+
+端到端（合成数据，1 epoch，仅验证管线）：stage1(B7) → stage3 冻结评估（`eval.json` 记录协议 +
+身份 + `reproduces_checkpoint`）→ stage4(B1, 0%/50% 分列 `A@drop00`/`A@drop50`) →
+`make_figures --kind robustness --metric roc_auc`（按种子平均并打印每点 n）→
+`export_feedback_case`（`before/after` 为真实权重，协议 `restored_from_checkpoint: True`）→
+带 `--resume` 复跑（`skip complete`）。
+
+**兼容性与仍需服务器材料的部分**
+
+- 旧 `metrics.json` / `eval.json` 仍可读：缺数据身份的记录标 `legacy`，不会被当作可复用证据；旧 `table[metric][channel]` 鲁棒性表仍可画图。
+- B0–B5 的 resolved config、run 名与 `state_dict` 不变；`metrics.json` 新增 `trainable_parameters`、`optimizer_steps`、`dataset.dataset_json_sha256`。
+- 未验证：CUDA 数值一致性（本机无 GPU，用例 skip）、真实数据重跑、服务器 11-30/12-02/12-03 的数字（脚本未入库）。
+- 影响旧结果解释的改动：数据身份与续跑契约（A/E）意味着**旧 `runs/` 里的记录不能直接 resume 复用**；
+  聚合规则（D/G）意味着历史上把不同比例/协议并成一张均值的表不能再照抄。
+
+## M6 下游入口（2026-12-04，补齐 D-035：main 上的自研实现）
+
+细节见 [`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`](M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md)。一句话：
+`scripts/run_downstream_de.py` + `src/cofi_gene/downstream.py` 实现了 `AGENTS.md` §4.4 的下游协议，
+并把报告暴露的三个问题做进了程序，而不是留给读者自己补：
+
+| 问题（来自报告） | 程序里的对应物 |
+| --- | --- |
+| 历史 DE 频率基线（0.3239）高于所有神经表示（B6/B0 0.3171） | `FrequencyBaseline`：训练目标的 `(细胞系 × 响应基因)` 频率，两条伪计数收缩，**只用训练目标拟合**，每次运行都进 `baselines.frequency` |
+| 目标端与响应端角色不对称（+0.0225 vs −0.0260） | `--target-source / --response-source {checkpoint,b0,zero}`：两端独立选表示，宽度不一致直接报错而不是补齐 |
+| "是否真的用了目标表示" | `--target-source zero`（训练+评估置零）与 `--controls permuted-target`（无不动点目标置换，默认 3 次均值） |
+| macro / micro 排序分歧（B0 与 B4 各自主导） | 每目标 macro AP（主）+ 目标×细胞系 AP（无阳性组记 0）+ 整体 AP + 阳性率，`metric: "macro_target_ap"` 显式命名 |
+
+协议与泄漏防线：按 `dataset.json` 的 `target_splits` 分组（不重新划分）、训练前断言三组互斥、上游冻结只做一次前向、
+按验证集每目标 AP 选 epoch、测试集只评一次、`ref_mean`/越界基因行被丢弃并计数。
+
+**本轮验证（本机 CPU，合成 DE 表，1–2 epoch）**
+
+```
+python -m pytest -q tests/test_downstream.py     # 18 passed
+python scripts/run_downstream_de.py --dry-run    # 只打印计划，不建目录
+端到端：m6_b0_target_b0_response_seed5/metrics.json 同时含 test 三层指标、frequency 基线、
+        permuted-target 对照、coverage/target_split/mlp 预算与 provenance
+```
+
+**没有做的事（必须注明）**：本机没有 PIE parquet 与 `real_v1_1`，因此**没有任何真实下游数字**；
+与服务器 `codex/m6-downstream` 的实现不同源，历史 M6 表格仍需按该代码重跑后才能对齐。
+
+## Week 6 / Week 8 补齐（2026-12-04）：矩阵驱动与交付表格
+
+AGENTS.md §7 的 Week 6 要求"B0–B7 首轮 DE AUPRC"、Week 8 要求"结果分析 + 报告与图表"。
+单跑入口只解决了"一次一个分配"，这两项还缺**矩阵驱动**和**表格生成**，本轮补齐：
+
+| 缺口 | 实现 | 判据 / 产物 |
+| --- | --- | --- |
+| Week 6：8 个上游表示 × 3 个 MLP 种子要跑 24 次，且 DE 表会被重复加载 24 遍 | `scripts/run_downstream_de.py --models b0..b7 --seeds 42 43 44 --frozen-from runs/m5_1/stage1`：DE 表与目标划分**只加载一次**，每格只编码自己的冻结表示并训练 MLP；单格失败不中断矩阵 | `downstream_summary.json/md`：每模型 `n/mean/std/per_seed` + `baselines.frequency` + `baselines.permuted_target` + `failures`；有失败返回码 1 |
+| Week 8：四张交付表靠手抄 | `scripts/make_report_tables.py`：从 run 产物生成表 1 基线 / 表 2 上游三种子 + 配对差 / 表 3 鲁棒性分比例 / 表 4 下游三层指标 + 两个对照，并同时写出图 1b 的输入 | `runs/report/tables/{tables.md,tables.json,downstream_table.json}`；`missing` 非空时返回码 2，缺哪张表就报哪张，不允许静默省略 |
+| 图 1b 缺输入 | 上述 `downstream_table.json` 就是 `make_figures --kind downstream` 的输入格式 | `figures/week7/fig1b_downstream_de.svg` |
+
+这两个入口与 runbook 的第 5、6 步对应；本地已用合成数据把「矩阵 → 四张表 → 图 1b」整条链跑通。
+
+## 八周任务的代码对照（2026-12-04 复核，`AGENTS.md` §7 / §9 / §10）
+
+| 周次 | 计划交付 | 代码入口 | 本地证据 | 服务器待跑 |
+| --- | --- | --- | --- | --- |
+| W1 环境与数据契约 | 数据可读、划分规则与交集确定 | `scripts/check_environment.py`、`src/cofi_gene/{string_io,gene_ids,pipeline}.py`、`configs/data.yaml`、`docs/DATA_CONTRACT.md` | `test_gene_ids/test_pipeline_synthetic/test_leakage`；合成构建 + 审计 PASS | 真实 STRING/PIE 构建与审计 |
+| W2 双图 + B0–B3 | 单图/双图基线稳定训练 | `src/cofi_gene/{graph_build,splits,negative_sampling,features}.py`、`models/`、`configs/b0–b3.yaml` | `test_models/test_train/test_week3_models`；`pytest` 41→426 | Stage 1 的 B0–B3 格 |
+| W3 B4/B5 | Gate 与跨图 Attention 公平对照 | `models/{fusion,attention}.py`、`configs/b4/b5.yaml` | `test_week3_models`（参数对齐、注意力形状、残差开关） | Stage 1/5 的 B4/B5 格 |
+| W4 B6/B7 | 单轮反馈闭环、B0–B7 全部跑通 | `models/feedback.py`、`configs/b6/b7.yaml` | `test_week4_feedback/test_week4_leakage`（`α=0` 等价、隐藏边不进反馈） | Stage 1/5 的 B6/B7 格 |
+| W5 上游消融 / 鲁棒性 / 错位 | LP 表格 + 鲁棒性曲线 | `scripts/{run_robustness,run_experiments}.py`、`perturbation.py` | `test_week5_*`、Stage 4 分比例汇总、`make_figures --kind robustness`（AP 与 AUROC） | Stage 2/4 正式矩阵 |
+| W6 下游 DE | B0–B7 首轮 DE AUPRC | `src/cofi_gene/downstream.py`、`scripts/run_downstream_de.py`（**矩阵模式**）、`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md` | `test_downstream`（22 个）；8×3 矩阵的 2×2 合成版端到端 | 真实 PIE 上的 8×3 矩阵 + 置零对照 |
+| W7 三种子 + 三类图 | mean±std、图 1a/2/3 | `scripts/{aggregate_seeds,make_figures,export_feedback_case}.py` | `test_week7_*`；聚合 → 图 1a/2（AP+AUROC）/3 全链跑通 | Stage 5 三种子 + 出图 |
+| W8 结果与交付 | 报告四张表 + 图 1b + 报告材料 | `scripts/make_report_tables.py` | `test_week8_report_tables`（6 个）；四张表 + `downstream_table.json` → 图 1b 跑通 | 用真实 run 目录生成正式表 |
+
+`AGENTS.md` §9 的完成标准逐项对照：
+
+- [x] 两张证据图 + 节点/边数/版本/覆盖率 → 构建报告 + `audit.json`（`visible_in_other_encode`）
+- [x] B0–B7 全部可运行、可复现（CI 每个 push 跑 B3–B7 + Stage 1/3/4/5 + 下游）
+- [x] Attention / Gate / Feedback 的成对消融（Stage 1 vs 5 + 配对差表）
+- [x] 隐藏边与测试标签的隔离（审计 C02–C09、`CoFiDataset.validate()`、下游按目标分组断言）
+- [x] 上游 LP / 鲁棒性 + 下游 DE 的指标口径（三层指标 + 频率基线 + 两个对照）
+- [x] 三种子 + 图表脚本（图 1a/2/3/1b 均由脚本生成）
+- [ ] **真实数据上的正式数字**：属于服务器执行项（runbook 第 1–6 步），代码侧已就绪
+- [ ] **课程报告 / PPT**：非代码交付物；内容直接取 `runs/report/tables/tables.md` + 四张图
+
+## 历史详细报告（按时间，保留原口径）
+
+[`docs/M6_THREE_SEED_ANALYSIS_2026-11-26.md`](M6_THREE_SEED_ANALYSIS_2026-11-26.md)（M6 三种子 + 逐目标）｜[`docs/M6_DOWNSTREAM_RESULTS_2026-11-26.md`](M6_DOWNSTREAM_RESULTS_2026-11-26.md)（M6 首轮）｜[`docs/M5_ROBUSTNESS_RESULTS_2026-11-25.md`](M5_ROBUSTNESS_RESULTS_2026-11-25.md)（M5）｜[`docs/FIRST_ROUND_RESULTS.md`](FIRST_ROUND_RESULTS.md)（B0–B5 首轮）｜[`docs/WEEK5_IMPLEMENTATION_REPORT.md`](WEEK5_IMPLEMENTATION_REPORT.md)（M5 代码侧）｜[`docs/WEEK4_IMPLEMENTATION_REPORT.md`](WEEK4_IMPLEMENTATION_REPORT.md)、[`docs/WEEK3_IMPLEMENTATION_REPORT.md`](WEEK3_IMPLEMENTATION_REPORT.md)
+
 
 ## Week 7 交付（2026-11-28，代码侧：固定超参 + 三种子聚合 + 三类图）
 

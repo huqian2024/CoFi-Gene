@@ -4,6 +4,7 @@
 
 - 本文是研究范围和实验协议的唯一基准；固定 B0–B7，不擅自追加模型。
 - 每次动代码前依次读取 `README.md`、`docs/STATUS.md`、`docs/DECISIONS.md`、`docs/DATA_CONTRACT.md`、`docs/ROADMAP.md`。
+- **服务器端一次跑完的入口是 `docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`**（数据审计 → Stage 1–5 → 聚合出图 → 下游 M6）；细节命令见 `docs/M5_1_SERVER_TRAINING_GUIDE.md` 与 `docs/WEEK7_SERVER_TRAINING_GUIDE.md`。
 - 把 `docs/STATUS.md` 视为最新进度，不能把计划误认作已实现；完成任务后更新状态、测试证据和下一步。
 - 修改模型/数据协议前检查泄漏：验证/测试隐藏边不得参与 GCN 或 Feedback，unseen perturbation 以目标基因为分组单位。
 - 不提交真实数据、模型权重、秘钥、服务器凭证；记录代码版本、seed、数据版本及可复现命令。
@@ -12,12 +13,14 @@
 ### 工程命令速查（不改变研究范围）
 
 - 安装：`python -m pip install -e '.[dev,data]'`；上游训练另装 `.[train]`（CPU 机器：`pip install --index-url https://download.pytorch.org/whl/cpu torch`）。
-- 测试：`python -m pytest -q`（338 个用例；缺少 torch / pyarrow 时相关用例自动 skip）。
+- 测试：`python -m pytest -q`（426 个用例；缺少 torch / pyarrow / CUDA 时相关用例自动 skip）。
 - 数据审计（训练前必须 PASS）：`python scripts/audit_dataset.py --dataset data/processed/<name> --out runs/m5_1/audit.json`
 - 非神经网络基线：`python scripts/run_baselines.py --dataset data/processed/<name> --out-dir runs/m5_1/baselines`
 - M5.1 阶段矩阵：`python scripts/run_experiments.py --stage {0..5} --dataset ... --dry-run|--resume`（指南：`docs/M5_1_SERVER_TRAINING_GUIDE.md`）
 - 三种子聚合：`python scripts/aggregate_seeds.py --runs runs/week7/stage5 --out-dir runs/week7/aggregate`
 - 三类图：`python scripts/make_figures.py --kind {upstream,downstream,robustness,feedback} --input ... --out ...`；反馈案例：`python scripts/export_feedback_case.py --checkpoint ... --dataset ...`（指南：`docs/WEEK7_SERVER_TRAINING_GUIDE.md`）
+- M6 下游（主指标 = 未见扰动目标的每目标 macro AP）：`python scripts/run_downstream_de.py --dataset data/processed/<name> --config configs/data.yaml --checkpoint runs/<...>/model.pt --target-source {checkpoint,b0,zero} --response-source {b0,checkpoint} --out-dir runs/m6/<run>`；矩阵模式加 `--models b0..b7 --seeds 42 43 44 --frozen-from runs/m5_1/stage1 --resume`。每次运行同时报 DE 频率基线、置零与目标置换对照（说明：`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`）
+- Week 8 交付表格（禁止手抄）：`python scripts/make_report_tables.py --baselines <baselines.json> --stage5 runs/m5_1/stage5 --stage4 runs/m5_1/stage4 --downstream runs/m6 --out-dir runs/report/tables`（四张表 + 图 1b 输入；缺表返回码 2）
 - 合成数据端到端：`python scripts/make_synthetic_dataset.py --raw data/raw/synthetic_v1 --processed data/processed/synthetic_v1`
 - 真实数据构建：填好 `configs/data.yaml` 后 `python scripts/build_dataset.py --config configs/data.yaml --out data/processed/<name>`
 - 训练：`python -m cofi_gene.train --config configs/b3.yaml --seed 42`（产物在 `runs/<run_name>/`；B4/B5 用 `configs/b4.yaml`、`configs/b5.yaml`）

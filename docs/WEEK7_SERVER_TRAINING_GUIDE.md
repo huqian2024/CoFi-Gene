@@ -110,16 +110,34 @@ python scripts/make_figures.py --kind feedback \
 - 案例 JSON 里每条边都有 `weight_before/weight_after/delta/score`，报告可引用具体数值；
 - 反馈只调整**既有训练边**的权重，不补边；图中红色=升权、蓝色=降权，线宽∝反馈后的权重。
 
-### 图 1b：下游 DE AUPRC（等 M6 入库后）
+### 图 1b：下游 DE AUPRC
 
-M6 的 `scripts/run_downstream_de.py` 入库后，把逐 run 结果整理成下面这张表，再出图：
+`scripts/run_downstream_de.py` 已在 main（设计见 `docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`）。
+每个「表示分配 × 种子」跑一次，输出 `runs/m6/<run_name>/metrics.json`，其 `test.macro_target_ap` 就是图 1b 用的值
+（同一份文件里的 `baselines.frequency`、`baselines.permuted_target` 与 `comparisons.*` 必须一起报，
+否则无法判断"神经表示是否超过频率基线"）：
+
+```bash
+# 目标端 = 冻结的上游表示，响应端 = 原始特征（服务器 M6 口径）
+for seed in 42 43 44; do
+  python scripts/run_downstream_de.py --dataset data/processed/real_v1_1 \
+    --config configs/data.yaml \
+    --checkpoint runs/m5_1/stage1/s1_b6_xfer_drop00_adj_seed42/model.pt \
+    --target-source checkpoint --response-source b0 --seed "$seed" \
+    --out-dir runs/m6/role/b6_target_b0_response
+done
+# 两个对照：置零（训练与评估都置零）与目标置换（默认 3 次均值）
+python scripts/run_downstream_de.py ... --target-source zero --out-dir runs/m6/role/zero_target
+```
+
+把逐 run 的 `test.macro_target_ap` 汇总成下面这张表再出图（`--seed` 不同即 n=3）：
 
 ```json
 {
   "metric": "macro_target_ap",
   "models": {
     "b0": {"mean": 0.0, "std": 0.0, "n": 3},
-    "b1": {"mean": 0.0, "std": 0.0, "n": 3}
+    "b6": {"mean": 0.0, "std": 0.0, "n": 3}
   }
 }
 ```
@@ -130,7 +148,8 @@ python scripts/make_figures.py --kind downstream \
   --out figures/week7/fig1b_downstream_de.svg
 ```
 
-若 M6 的 `metrics.json` 字段与本表不同，**不要手改数字**，把字段名回报，本地加一层适配。
+若下游 `metrics.json` 的字段与上表不同，**不要手改数字**，把字段名回报，本地加一层适配。
+注意本入口与服务器 `codex/m6-downstream` 不是同一份代码，历史 M6 数字不能直接引用，必须用本入口重跑。
 
 
 ## 7. 需要回传的文件

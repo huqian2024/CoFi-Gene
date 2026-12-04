@@ -161,6 +161,34 @@ jobs:
           assert evaluated["metrics"]["A"]["n_positives"] > 0
           print("M5.1 staged protocol smoke OK")
           PY
+      - name: M6 downstream smoke (frozen embedding + baselines + controls)
+        run: |
+          python scripts/run_downstream_de.py --dataset data/processed/ci_synthetic \
+            --de K562=data/raw/ci_synthetic/pie/de/K562.parquet \
+            --de RPE1=data/raw/ci_synthetic/pie/de/RPE1.parquet \
+            --target-source b0 --response-source b0 \
+            --epochs 2 --batch-size 128 --hidden 16 8 --max-rows 300 --seed 42 \
+            --out-dir runs/ci_m6
+          python - <<'PY'
+          import json
+          payload = json.load(open(
+              "runs/ci_m6/m6_b0_target_b0_response_seed42/metrics.json",
+              encoding="utf-8"))
+          assert payload["metric"] == "macro_target_ap"
+          test_block = payload["test"]
+          assert test_block["n_rows"] > 0 and test_block["n_targets"] > 0
+          assert 0.0 <= test_block["macro_target_ap"] <= 1.0
+          assert 0.0 <= test_block["target_context_ap"] <= 1.0
+          assert 0.0 <= test_block["overall_ap"] <= 1.0
+          assert test_block["n_targets"] == payload["target_split"]["n_test_targets"]
+          # the strongest baseline and the "wrong target" control are mandatory
+          assert payload["baselines"]["frequency"]["test"]["macro_target_ap"] is not None
+          assert payload["baselines"]["permuted_target"]["test"]["n_permutations"] == 3
+          assert payload["comparisons"]["test_vs_frequency"]["n_targets"] > 0
+          assert payload["target_split"]["unassigned_rows"] == 0
+          assert payload["dataset"]["dataset_sha256"]
+          print("M6 downstream smoke OK")
+          PY
       - name: Week 7 aggregation and figure smoke
         run: |
           python scripts/run_experiments.py --stage 5 \
@@ -202,4 +230,49 @@ jobs:
           test -s runs/ci_w7/fig1_upstream.svg
           test -s runs/ci_w7/fig2_robustness.svg
           test -s runs/ci_w7/fig3_feedback.svg
+      - name: M6 downstream matrix + Week 8 report tables smoke
+        run: |
+          python scripts/run_experiments.py --stage 1 \
+            --dataset data/processed/ci_synthetic --only-models b0 b1 \
+            --epochs 1 --out-dir runs/ci_m6/stage1
+          python scripts/run_downstream_de.py --dataset data/processed/ci_synthetic \
+            --de K562=data/raw/ci_synthetic/pie/de/K562.parquet \
+            --de RPE1=data/raw/ci_synthetic/pie/de/RPE1.parquet \
+            --models b0 b1 --seeds 42 43 --frozen-from runs/ci_m6/stage1 \
+            --target-source checkpoint --response-source checkpoint \
+            --epochs 1 --batch-size 128 --hidden 16 8 --max-rows 300 \
+            --out-dir runs/ci_m6/matrix
+          python scripts/run_baselines.py --dataset data/processed/ci_synthetic \
+            --out-dir runs/ci_report/baselines --summary-name ci
+          python scripts/make_report_tables.py \
+            --baselines runs/ci_report/baselines/ci.json \
+            --stage5 runs/ci_w7/stage5 --stage4 runs/ci_w7/stage4 \
+            --downstream runs/ci_m6/matrix --out-dir runs/ci_report/tables
+          python scripts/make_figures.py --kind downstream \
+            --input runs/ci_report/tables/downstream_table.json \
+            --out runs/ci_report/fig1b_downstream.svg
+          python - <<'PY'
+          import json
+          summary = json.load(open("runs/ci_m6/matrix/downstream_summary.json",
+                                   encoding="utf-8"))
+          assert set(summary["models"]) == {"b0", "b1"}, summary["models"]
+          for model, entry in summary["models"].items():
+              assert entry["n"] == 2, (model, entry)
+              assert entry["std"] is not None
+          assert summary["failures"] == []
+          assert summary["baselines"]["frequency"]["macro_target_ap"] is not None
+          assert summary["baselines"]["permuted_target"]["n_permutations"] == 3
+          tables = json.load(open("runs/ci_report/tables/tables.json",
+                                  encoding="utf-8"))
+          assert tables["missing"] == [], tables["missing"]
+          for name in ("baselines", "upstream", "robustness", "downstream"):
+              assert tables[name]["status"] == "ok", name
+          figure_input = json.load(open("runs/ci_report/tables/downstream_table.json",
+                                        encoding="utf-8"))
+          assert figure_input["metric"] == "macro_target_ap"
+          assert set(figure_input["models"]) == {"b0", "b1"}
+          print("M6 matrix + Week 8 tables smoke OK")
+          PY
+          test -s runs/ci_report/tables/tables.md
+          test -s runs/ci_report/fig1b_downstream.svg
 

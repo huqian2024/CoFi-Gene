@@ -2,15 +2,18 @@
 
 基于两张 STRING 证据图、独立 GCN、跨图融合和单轮 Graph Feedback 的 Gene Embedding 课程项目。
 
-> 🚀 **负责真实数据与 GPU 训练的同学请直接看 [`TRAINING_HANDOFF.md`](TRAINING_HANDOFF.md)**
-> —— 进度差说明、P0–P3 优先任务、可直接复制的环境/数据/训练命令、验收表与"第一波最低交付标准"。
+> 🚀 **负责真实数据与 GPU 训练的同学请先看 [`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md)**
+> —— 一页执行顺序（数据审计 → Stage 1–5 → 聚合出图 → 下游 M6）、每步判据、常见故障；
+> 细节在 [`TRAINING_HANDOFF.md`](TRAINING_HANDOFF.md)、[`docs/M5_1_SERVER_TRAINING_GUIDE.md`](docs/M5_1_SERVER_TRAINING_GUIDE.md)、
+> [`docs/WEEK7_SERVER_TRAINING_GUIDE.md`](docs/WEEK7_SERVER_TRAINING_GUIDE.md)。
 
-**先读**：`AGENTS.md`（研究范围与 B0–B7 设计）→ [`docs/STATUS.md`](docs/STATUS.md)（当前事实与下一步）→ [`docs/DECISIONS.md`](docs/DECISIONS.md)（已锁定及待确认决定）→ [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md)（数据约定）→ [`docs/TEAM_HANDOFF.md`](docs/TEAM_HANDOFF.md)（队友视角交接：已完成/需确认/需准备/需验证）。
+**先读**：`AGENTS.md`（研究范围与 B0–B7 设计）→ [`docs/STATUS.md`](docs/STATUS.md)（当前事实与下一步；
+**顶部「任务索引」是唯一入口**，标明每份报告来自哪个提交、哪个 main 入口、产物在哪、是否本地复算）→ [`docs/DECISIONS.md`](docs/DECISIONS.md)（已锁定及待确认决定）→ [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md)（数据约定）→ [`docs/TEAM_HANDOFF.md`](docs/TEAM_HANDOFF.md)（队友视角交接：已完成/需确认/需准备/需验证）。
 
 > 当前状态：数据管线、B0–B3（Week 2）、**B4/B5（Week 3）**、**B6/B7（Week 4：One-Step Graph Feedback）**、
 > **Week 5 / M5（缺边鲁棒性、双视图遮蔽、Gene ID 错位对照）** 与
 > **M5.1（Evaluation Audit & Protocol Enhancement）** 的代码均已实现，
-> 本机在**合成数据 + CPU** 上验证（338 个用例；B6/B7 已通过防泄漏审计与 `α=0` 等价性验证）；
+> 本机在**合成数据 + CPU** 上验证（426 个用例；B6/B7 已通过防泄漏审计与 `α=0` 等价性验证）；
 > **Week 7（三种子聚合与三类图）的工具链已就绪**：`scripts/aggregate_seeds.py`（mean±样本 std、同 seed 配对差、预算饱和检查）、
 > `scripts/make_figures.py`（upstream/downstream/robustness/feedback 四类 SVG）、`scripts/export_feedback_case.py`；
 > 正式的三 seed 训练与出图仍需服务器按 [`docs/WEEK7_SERVER_TRAINING_GUIDE.md`](docs/WEEK7_SERVER_TRAINING_GUIDE.md) 执行。
@@ -52,7 +55,7 @@ export HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890
 
 ```bash
 python -m pip install -e '.[dev,data]'          # 数据管线 + 测试
-python -m pytest -q                              # 338 个用例（缺 torch 时训练用例自动 skip）
+python -m pytest -q                              # 426 个用例（缺 torch / CUDA 时相关用例自动 skip）
 
 # 1) 用合成数据把整条链路跑通（无需下载、无需 GPU）
 python scripts/make_synthetic_dataset.py --raw data/raw/synthetic_v1 \
@@ -94,6 +97,30 @@ python scripts/make_figures.py --kind feedback \
 # 6) 真实数据：先填 configs/data.yaml 的文件路径与已确认参数，再构建（新版本目录，不覆盖 real_v1）
 python scripts/build_dataset.py --config configs/data.yaml --out data/processed/real_v1_1
 python scripts/audit_dataset.py --dataset data/processed/real_v1_1
+
+# 7) M6 下游 DE（冻结上游表示 + 统一 MLP + 最强对照 + 三层指标）
+#    主指标 = 未见扰动目标的每目标 macro AP；frequency 基线、置零与目标置换对照都会一起报
+python scripts/run_downstream_de.py --dataset data/processed/real_v1_1 \
+    --config configs/data.yaml \
+    --checkpoint runs/m5_1/stage1/s1_b6_xfer_drop00_adj_seed42/model.pt \
+    --target-source checkpoint --response-source b0 --seed 42 \
+    --out-dir runs/m6/role/b6_target_b0_response
+#    矩阵模式：8 个上游表示 × 3 个 MLP 种子，DE 表只加载一次（Week 6 交付）
+python scripts/run_downstream_de.py --dataset data/processed/real_v1_1 \
+    --config configs/data.yaml --models b0 b1 b2 b3 b4 b5 b6 b7 --seeds 42 43 44 \
+    --frozen-from runs/m5_1/stage1 --target-source checkpoint --response-source b0 \
+    --device cuda --resume --out-dir runs/m6/role/matrix
+python scripts/run_downstream_de.py ... --target-source zero   # 置零对照
+python scripts/run_downstream_de.py ... --dry-run              # 只看计划
+
+# 8) Week 8 交付表格（脚本生成，禁止手抄）+ 图 1b
+python scripts/make_report_tables.py \
+    --baselines runs/m5_1/baselines/real_v1_1.json \
+    --stage5 runs/m5_1/stage5 --stage4 runs/m5_1/stage4 \
+    --downstream runs/m6 --out-dir runs/report/tables
+python scripts/make_figures.py --kind downstream \
+    --input runs/report/tables/downstream_table.json \
+    --out figures/week7/fig1b_downstream_de.svg
 ```
 
 训练机需要单独安装 torch（按该机 CUDA 版本选择 wheel）：
@@ -118,6 +145,7 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch   # CPU 机�
 | `src/cofi_gene/aggregate.py` | **Week 7** 多种子聚合：mean±样本 std、同 seed 配对差、预算饱和与 `integrity` 阻断标记 |
 | `src/cofi_gene/figures.py` | **Week 7** 零依赖 SVG 渲染：柱状图（误差线/缺值）、折线图、反馈案例图 |
 | `src/cofi_gene/feedback_report.py` | **Week 7** B6/B7 每条边的 before/after/Δ 与局部案例选择 |
+| `src/cofi_gene/downstream.py` | **M6** 下游 DE：按扰动目标分组的行装配、三层指标（每目标 macro / 目标×细胞系 / 整体）、DE 频率基线、置零与目标置换对照、冻结表示的 MLP |
 | `src/cofi_gene/perturbation.py` | 缺边两模式（`adjacency` / `supervision_aware`）、按通道删边、错位置换；遮蔽委托 `protocols` |
 | `src/cofi_gene/features.py` | `gene_text` 读取与 3072→128（SVD/PCA，固定符号） |
 | `src/cofi_gene/pie_io.py` | PIE DE 表读取与**唯一**标签规则 |
@@ -127,15 +155,18 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch   # CPU 机�
 | `src/cofi_gene/train.py` | 共同训练器（LP BCE + 固定负样本 + val 早停 + test 只评一次） |
 | `src/cofi_gene/synthetic.py` | 合成 STRING/PIE 文件生成器（含若干"陷阱"用于测试） |
 | `configs/` | `_base.yaml`、`b0–b7.yaml`、`data.yaml`、`data.synthetic.yaml` |
-| `scripts/` | `build_dataset.py`、`make_synthetic_dataset.py`、`inspect_pie_de.py`、`check_environment.py`、`run_robustness.py`（M5）、**`audit_dataset.py` / `run_baselines.py` / `run_experiments.py`（M5.1）**、**`aggregate_seeds.py` / `make_figures.py` / `export_feedback_case.py`（Week 7）** |
+| `scripts/` | `build_dataset.py`、`make_synthetic_dataset.py`、`inspect_pie_de.py`、`check_environment.py`、`run_robustness.py`（M5）、**`audit_dataset.py` / `run_baselines.py` / `run_experiments.py`（M5.1）**、**`aggregate_seeds.py` / `make_figures.py` / `export_feedback_case.py`（Week 7）**、**`run_downstream_de.py`（M6 下游，含 8×3 矩阵模式）**、**`make_report_tables.py`（Week 8 四张交付表 + 图 1b 输入）** |
 
 ## 当前边界（务必区分"已实现"与"已验证"）
 
 - 已实现并测试：数据读取/对齐/划分/防泄漏/负采样互斥/特征压缩/**B0–B7 训练与评估**，
   **M5.1 数据审计、两套可见性协议、两种删边模式、困难负样本、非神经网络基线、阶段化实验矩阵**，
-  **Week 7 的三种子聚合与三类图工具链**，全部在**合成数据 + CPU** 上验证（`338 passed`）。
+  **Week 7 的三种子聚合与三类图工具链**，全部在**合成数据 + CPU** 上验证（`426 passed, 1 skipped`）。
 - **未做**：真实数据重训（需 `real_v1_1`）、GPU 验证、M5.1 Stage 0–5 与 Week 7 Stage 5 的真实执行、
-  服务器 `codex/*` 分支入库、下游 M6 用修复后表示重跑、图 1b（下游 DE）的生成。
+  服务器 `codex/*` 分支入库、**真实数据上的 M6 下游重跑（main 已有 `scripts/run_downstream_de.py`，本机无 PIE parquet 未跑）**、
+  图 1b（下游 DE）的生成。
+- M6 下游入口的设计与对照见 [`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`](docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md)；
+  它与服务器 `codex/m6-downstream` **不是同一份实现**，两边数字不可互换。
 - M5/M6 历史数值只能标注为"原始评估协议下的初步结果"；见 [`docs/M5_1_EVALUATION_AUDIT.md`](docs/M5_1_EVALUATION_AUDIT.md)。
 - 待团队确认的参数见 `docs/DECISIONS.md`（D-005、D-009～D-018、D-019～D-021、D-022/D-023、D-024～D-026、**D-027～D-032**）。
 - 训练负责人请直接使用 [`docs/M5_1_SERVER_TRAINING_GUIDE.md`](docs/M5_1_SERVER_TRAINING_GUIDE.md)；

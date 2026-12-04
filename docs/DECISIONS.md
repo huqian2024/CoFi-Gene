@@ -1,29 +1,3 @@
-# 决策记录（append-only，改变决定时新增而不是悄悄覆盖）
-
-| ID | 状态 | 决策 / 问题 | 理由 / 下一步 |
-| --- | --- | --- | --- |
-| D-001 | 已锁定 | 只做 B0–B7；不加第三图/大型模型 | 与原 `AGENTS.md` 一致 |
-| D-002 | 已锁定 | 两张 STRING 证据通道：experimental、co-expression | 同一个 STRING 数据库的两个视图 |
-| D-003 | 已锁定 | 主要指标：上游 LP AUPRC，下游 unseen-target DE AUPRC | 防止偏离研究问题 |
-| D-004 | 已锁定 | 下游分组键为扰动目标基因，跨细胞系同一目标不能跨 split | 避免泄漏 |
-| D-005 | 待定 | STRING 版本、species、threshold、重合边遮蔽协议 | 两人确认后固化 |
-| D-006 | 待定 | gene_text 3072→128 的统一变换（如仅拟合公开先验的 PCA） | 避免 B0 与 GCN 输入不公平 |
-| D-007 | 待定 | DE 标签：例如 p_adj < 0.05，是否考虑 log2FC | 所有模型一套规则，记录阳性率 |
-| D-008 | 待定 | 数据 hash / manifest 格式、文件存放约定 | 实验复现要求；实现见 `docs/DATA_CONTRACT.md` 第 4 节，格式仍需确认 |
-| D-009 | 待确认 | STRING 蛋白 → 基因符号的归一化与冲突策略（实现：大写、去 Ensembl 版本号、同一符号保留字典序最小 protein id） | 影响最终节点数；需生物学方向确认无歧义 |
-| D-010 | 待确认 | 同一基因对在通道内重复出现时的分数合并（实现：取最大值） | 取均值/最大值会改变边权分布 |
-| D-011 | 待确认 | 边权是否归一化（实现：`none` 保留 STRING 0–1000；可选 `minmax`） | 直接影响 GCN 消息幅度与收敛 |
-| D-012 | 待确认 | `gene_text` 3072→128 的压缩方式（实现：固定符号的 SVD/PCA，默认不做 z-score） | B0 与 GCN 输入必须公平；若改方法需重跑全部模型 |
-| D-013 | 已实现（可复议） | 上游不引入 PyG，用 `torch.sparse` 实现两层 GCN | 避免 RTX 5090 上 PyG/CUDA wheel 兼容风险；数学与 GCN 定义一致 |
-| D-014 | 待确认 | DE 标签规则最终形式（实现：`p_adj < 0.05`，`min_abs_log2fc` 默认关闭） | 决定下游阳性率与 AUPRC 基线 |
-| D-015 | 待确认 | 负样本比例与是否跨 epoch 重采样（实现：每个 split 1:1，构建时固定，所有模型共用） | 影响 AUPRC 可比性；固定可保证公平 |
-| D-016 | 待确认 | 是否启用"双视图均遮蔽"口径（实现默认 `mask_other_view: false`） | M5 鲁棒性实验前必须定口径 |
-| D-017 | 待确认 | 特征降维在哪个基因集上拟合（实现在最终节点集上拟合） | 若在全库拟合，节点集变化时需重建 |
-| D-018 | 待确认 | 上游训练预算（`_base.yaml` 的 lr/epochs/early-stop 为占位值） | M3 固定预算后才能比较 B0–B7 |
-| D-019 | 待确认（按 Week 3 执行指令实现） | B4 门控形式：`g = sigmoid(Linear([H_A;H_B]))`（单层，无隐藏层），`H = g⊙H_A+(1-g)⊙H_B`，只输出**一个**融合向量 | 换公式需重跑 B4/B7；依据见 `docs/WEEK3_IMPLEMENTATION_REPORT.md` §5、§14 |
-| D-020 | 待确认（按 Week 3 执行指令实现） | B5 注意力形式：4 头 × 32 维、每基因 2 个候选 token（自身图 + 另一图）、来源特异 Q/K/V、双向对称、**残差默认关闭**（`attention_residual` 可开）、`attention_dropout` 跟随 `model.dropout` | 换形式/头数/残差开关需重跑 B5/B6；依据见 `docs/WEEK3_IMPLEMENTATION_REPORT.md` §6、§14 |
-| D-021 | 待确认（实现已固定） | B4/B5 的上游监督：每个通道各自的 edge head + 各自 BCE，**打分对象是最终 `[N,128]` 嵌入**（B4 的门控输出 / B5 的 `[Z_A;Z_B]` 投影） | 若改为直接给 `Z_A/Z_B` 打分，`[Z_A;Z_B]→128` 投影在训练中无梯度（下游会用到未训练的随机投影），必须先解决 |
-
 ## 工程实现选择（由 coding 负责同学决定，可随时复议）
 
 - 上游模型/训练器不依赖 PyG（见 D-013），数据与划分代码不依赖 torch，便于 CPU 与 CI 验证。
@@ -129,3 +103,42 @@
 | D-034 | **已锁定** | Week 7 三种子（Stage 5）使用 `data/processed/real_v1_1` + `cross_view_transfer`（Protocol A），种子 42/43/44，只改模型初始化/训练洗牌种子，数据划分固定。报告必须同时给出 `audit.json` 里每通道的 `visible_in_other_encode` / 比例。 | 与历史数字可比；Protocol A 的结论只能表述为"跨证据迁移"。`dual_view_strict_holdout` 留作 Stage 2 的严格性诊断，不与 Stage 5 混表。 |
 | D-035 | **已决定**（等待 M6 代码） | 图 1（下游 DE AUPRC）**不使用文档里手抄的数值**：等 `codex/m6-downstream`（`8ff31f8`、`scripts/run_downstream_de.py`）入库后，由该入口产出逐 run 的 `metrics.json`，再用 `scripts/aggregate_seeds.py`（若字段不同则加薄适配）生成标准表，最后 `scripts/make_figures.py --kind downstream` 出图。 | 手抄数值无法追溯、也无法验证三种子的原始文件；用未入库的数值画图会违反"结果必须可回溯"的原则。在 M6 入库前，图 1 的位置由**上游 AP 图**（同脚本生成）占位，并在报告中标注"下游图待 M6 复现"。 |
 
+
+## M5.2 新增决策（2026-12-04，append-only；只修工程契约，不改研究范围）
+
+| 编号 | 状态 | 决策 | 理由 / 影响 |
+| --- | --- | --- | --- |
+| D-036 | 已实现（P0） | **一次运行只有一个数据身份**：批量入口（`run_experiments.py` / `run_robustness.py`）把 `--dataset` 解析一次，同时用于加载、写进 resolved config 的 `data.processed_dir`，以及审计 A06 和 `dataset_sha256`。`metrics.json.dataset` 另记 `dataset_json_sha256`（节点顺序、特征身份与目标划分都在 `dataset.json` 里，NPZ 字节哈希看不到）。纯内存调用方以 `processed_dir=None` 明确表示"无磁盘来源"。 | 修复前：脚本用 `--dataset` 的数据，却到默认合成目录做审计与哈希；默认目录缺失时正确输入被拒（A06 FAIL），默认目录存在时结果带上另一份数据的身份。旧 `dataset_sha256` 含义不变（NPZ 字节哈希），新字段是附加信息。 |
+| D-037 | 已实现（P0） | **只剥离 Ensembl stable ID 的版本后缀**：`ENSG00000141510.17` → `ENSG00000141510`；普通符号的「点+数字」（`TEST.1`、`TEST.2`）原样保留。规则版本号记为 `gene_ids.GENE_ID_RULE_VERSION = 2`，写入 `dataset.json.meta.gene_id_rule`。 | 修复前任意 `.<数字>` 结尾都被截断，`TEST.1`/`TEST.2` 会被合并成同一符号，导致特征行与节点不再一一对应。已生成的数据集**不重写**，靠新目录区分；特征行重复检查保留。 |
+| D-038 | 已实现（P0） | **无参数模型直接评分**：当 `feature_dim == fusion_dim`（真实 128→128 B0）+ 无参数 `dot` head 时，B0 没有任何可训练参数，训练器在 `metrics.json` 里记 `model.trainable_parameters = 0`、`optimizer_steps = 0`、`best_epoch = 0`、`history = []`，只做一次验证/测试评分；不构造 `Adam`。预算统计因此不会把这格算作"训练触顶"。 | 修复前 `torch.optim.Adam(model.parameters())` 在空参数列表上直接抛 `ValueError`，真实数据上的 B0 无法运行。带投影或可学习 head 的 B0 路径不变。 |
+| D-039 | 已实现（P0） | **删边比例是观测键的一部分**：阶段汇总按 `(model, channel, ratio, seed)` 唯一标识观测，只在同一比例内跨种子求均值；多比例阶段每格单独成列（`A@drop00` / `A@drop50`）。鲁棒性折线按 `(model, ratio)` 对种子取均值，并按请求的指标读对应列（`average_precision`←`channels`、`roc_auc`←`auroc`），未知指标在写 SVG 前报错。重复观测键只取首个并给出诊断。 | 修复前 Stage 4 的 0% 与 50% 被当成同一组"重复观测"（4 行 → `n=4, mean=0.5`），图上同一模型的同一比例还会被最后一个种子覆盖，且请求 AUROC 时读到的是 AP 列。旧 `table[metric][channel]` 格式仍可读。 |
+| D-040 | 已实现（P1） | **续跑只复用可核验的格子**：训练格要求 `status=complete` + 模型/种子/比例/数据身份（目录+sha256）+ `model.pt`/`config.json` + 与 `audit_mode` 相符的 `audit.status=PASS`；冻结格要求 `eval.json` 的模型、split、逐通道指标结构、数据目录与 checkpoint 存在。`train.py` 先写 `status=running` 标记，产物（audit/config/weights）写完后**最后**用临时文件原子替换 `metrics.json`。旧记录可读但标为 `legacy`，不自动复用。 | 修复前只看 `status` 字段：`{"status":"complete"}` 就算完成（Stage 3 干脆没有 `metrics.json`），坏 JSON 会中断整张汇总，训练异常中断会留下"完成"标记，同名目录可能残留另一数据集/split 的结果。摘要现在会列出未完成格子的原因。 |
+| D-041 | 已实现（P1） | **冻结评估与反馈案例还原 checkpoint 的图协议**：从 checkpoint 的 data 配置起步，再叠加显式参数（显式 `0.0` 可覆盖原比例；显式协议会清掉遗留的 `mask_other_view`），并按 `(num_nodes, seed)` 重新注册非持久 buffer 的跨图错位置换（输出指纹）。结果记录实际协议、删边通道、错位指纹、显式覆盖项，以及有序节点/特征/编码图/正边划分的逐数组哈希；旧 checkpoint 缺元数据时列出"无法核对"的条件。反馈案例的 `before` 复用 `feedback_weights` 的缺省语义（无权重=1），并用模型前向用的同一邻接打分。 | 修复前 `evaluate.py` / `export_feedback_case.py` 从空 data 块重建扰动，删边比例与遮蔽协议全部丢失，`eval()` 也可能在错误的图上评分；未加权图还会导出 `before=0, after=1` 的伪变化。Stage 3 允许更换评估负样本，所以仍**只比数据目录，不要求整份 NPZ 哈希相等**。 |
+| D-042 | 已实现（P1） | **审计拦住坏权重、聚合拦住不可比结果**：C06 检查权重一维、长度与有限性（NaN/Inf/`(E,1)` 都 FAIL，空数组合法）；A07 往返检查补上四类权重与 `target_splits`。`aggregate()` 先按"条件"分组（数据身份、split、协议、删边模式与比例、负采样方案、错位控制、删边通道），跨条件**不出合并均值**、`integrity.blocking=True` 并给出分组与未知字段；同条件的三种子仍照常给标准差。 | 修复前只核对 `weights.size`，NaN 权重能通过审计并污染所有归一化邻接；不同 seed/不同删边比例混在一张表也能得到 `blocking=False`，会被当成"同条件重复"。合法的多比例 Stage 4 仍可看图（按比例分点）或读 `conditions` 分组。 |
+| D-043 | 已实现（M6 下游入口，取代 D-035 的"等待"状态） | **在 main 实现下游 DE 入口**（`src/cofi_gene/downstream.py` + `scripts/run_downstream_de.py`），输入 `[目标表示; 响应表示; ref_mean; 细胞系 one-hot]`（真实数据 261 维，宽度由数据算出）；主指标固定为**未见扰动目标的每目标 macro AP**，同时报目标×细胞系 AP（无阳性组记 0）、整体 AP 与阳性率；训练前一等公民是 **DE 频率基线**（训练目标的 `(细胞系 × 响应基因)` 频率、两条伪计数收缩、只用训练目标拟合）、**置零对照**（`--target-source zero` 训练+评估都置零）与**目标置换对照**（无不动点、跨细胞系一致、默认 3 次均值）。划分直接取 `dataset.json` 的 `target_splits` 并断言三组互斥；上游冻结，按验证集每目标 AP 选 epoch，测试集只评一次。 | 报告暴露的三个问题需要一个能把它们量出来的程序：频率基线强于所有神经表示（0.3239 vs 0.3171）、目标端与响应端角色不对称（+0.0225 vs −0.0260）、"是否真的用了目标表示"必须有置零/置换对照。与服务器 `codex/m6-downstream`（`8ff31f8`）**不同源**，历史 M6 表格仍需按该代码重跑才能对齐；本机无 PIE parquet，故本轮**没有真实下游数字**。 |
+
+# 决策记录（append-only，改变决定时新增而不是悄悄覆盖）
+
+| ID | 状态 | 决策 / 问题 | 理由 / 下一步 |
+| --- | --- | --- | --- |
+| D-001 | 已锁定 | 只做 B0–B7；不加第三图/大型模型 | 与原 `AGENTS.md` 一致 |
+| D-002 | 已锁定 | 两张 STRING 证据通道：experimental、co-expression | 同一个 STRING 数据库的两个视图 |
+| D-003 | 已锁定 | 主要指标：上游 LP AUPRC，下游 unseen-target DE AUPRC | 防止偏离研究问题 |
+| D-004 | 已锁定 | 下游分组键为扰动目标基因，跨细胞系同一目标不能跨 split | 避免泄漏 |
+| D-005 | 待定 | STRING 版本、species、threshold、重合边遮蔽协议 | 两人确认后固化 |
+| D-006 | 待定 | gene_text 3072→128 的统一变换（如仅拟合公开先验的 PCA） | 避免 B0 与 GCN 输入不公平 |
+| D-007 | 待定 | DE 标签：例如 p_adj < 0.05，是否考虑 log2FC | 所有模型一套规则，记录阳性率 |
+| D-008 | 待定 | 数据 hash / manifest 格式、文件存放约定 | 实验复现要求；实现见 `docs/DATA_CONTRACT.md` 第 4 节，格式仍需确认 |
+| D-009 | 待确认 | STRING 蛋白 → 基因符号的归一化与冲突策略（实现：大写、去 Ensembl 版本号、同一符号保留字典序最小 protein id） | 影响最终节点数；需生物学方向确认无歧义 |
+| D-010 | 待确认 | 同一基因对在通道内重复出现时的分数合并（实现：取最大值） | 取均值/最大值会改变边权分布 |
+| D-011 | 待确认 | 边权是否归一化（实现：`none` 保留 STRING 0–1000；可选 `minmax`） | 直接影响 GCN 消息幅度与收敛 |
+| D-012 | 待确认 | `gene_text` 3072→128 的压缩方式（实现：固定符号的 SVD/PCA，默认不做 z-score） | B0 与 GCN 输入必须公平；若改方法需重跑全部模型 |
+| D-013 | 已实现（可复议） | 上游不引入 PyG，用 `torch.sparse` 实现两层 GCN | 避免 RTX 5090 上 PyG/CUDA wheel 兼容风险；数学与 GCN 定义一致 |
+| D-014 | 待确认 | DE 标签规则最终形式（实现：`p_adj < 0.05`，`min_abs_log2fc` 默认关闭） | 决定下游阳性率与 AUPRC 基线 |
+| D-015 | 待确认 | 负样本比例与是否跨 epoch 重采样（实现：每个 split 1:1，构建时固定，所有模型共用） | 影响 AUPRC 可比性；固定可保证公平 |
+| D-016 | 待确认 | 是否启用"双视图均遮蔽"口径（实现默认 `mask_other_view: false`） | M5 鲁棒性实验前必须定口径 |
+| D-017 | 待确认 | 特征降维在哪个基因集上拟合（实现在最终节点集上拟合） | 若在全库拟合，节点集变化时需重建 |
+| D-018 | 待确认 | 上游训练预算（`_base.yaml` 的 lr/epochs/early-stop 为占位值） | M3 固定预算后才能比较 B0–B7 |
+| D-019 | 待确认（按 Week 3 执行指令实现） | B4 门控形式：`g = sigmoid(Linear([H_A;H_B]))`（单层，无隐藏层），`H = g⊙H_A+(1-g)⊙H_B`，只输出**一个**融合向量 | 换公式需重跑 B4/B7；依据见 `docs/WEEK3_IMPLEMENTATION_REPORT.md` §5、§14 |
+| D-020 | 待确认（按 Week 3 执行指令实现） | B5 注意力形式：4 头 × 32 维、每基因 2 个候选 token（自身图 + 另一图）、来源特异 Q/K/V、双向对称、**残差默认关闭**（`attention_residual` 可开）、`attention_dropout` 跟随 `model.dropout` | 换形式/头数/残差开关需重跑 B5/B6；依据见 `docs/WEEK3_IMPLEMENTATION_REPORT.md` §6、§14 |
+| D-021 | 待确认（实现已固定） | B4/B5 的上游监督：每个通道各自的 edge head + 各自 BCE，**打分对象是最终 `[N,128]` 嵌入**（B4 的门控输出 / B5 的 `[Z_A;Z_B]` 投影） | 若改为直接给 `Z_A/Z_B` 打分，`[Z_A;Z_B]→128` 投影在训练中无梯度（下游会用到未训练的随机投影），必须先解决 |
