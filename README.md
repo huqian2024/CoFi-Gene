@@ -115,6 +115,10 @@ python scripts/run_downstream_de.py ... --dry-run              # 只看计划
 python scripts/run_downstream_de.py ... --downstream-mode frequency_residual
 #   可选：固定折外频率先验 + 神经残差（默认 plain_mlp 不变）；残差最后一层零初始化，
 #   epoch 0 即频率基线，便于量化“冻结表示在强频率基线上额外提供了多少排序信息”
+python scripts/run_downstream_de.py --dataset data/processed/<name> --de K562=... \
+    --target-source b0 --downstream-mode neighbor_frequency
+#   验证集专用、无可训练参数：用 dataset.X 检索相似训练目标，按其响应谱修正频率基线，
+#   输出 P / N / S（S 为验证目标向量置换后的对照）；不需要 --checkpoint，也不评分 test
 
 # 8) Week 8 交付表格（脚本生成，禁止手抄）+ 图 1b
 python scripts/make_report_tables.py \

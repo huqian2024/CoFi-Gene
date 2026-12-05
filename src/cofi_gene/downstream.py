@@ -43,6 +43,16 @@ Two downstream modes share this harness (``train_mlp(downstream_mode=...)``):
     does the frozen target representation add *on top of* the strong frequency
     baseline" a directly measurable number instead of an inference.
 
+A third, **training-free** mode lives next to them (``NEIGHBOR_MODE``):
+
+``neighbor_frequency``
+    correct the frequency baseline ``P(c, r)`` with the response spectra of the
+    most similar **training** targets (:func:`build_neighbor_reference` /
+    :func:`score_neighbor_rows`). Missing observations are ``nan`` and abstain; a
+    query with no usable neighbour predicts exactly ``P``. It is a validation-only
+    diagnostic (P / N / shuffled-target S), not a trained model, and it never reads
+    the labels of the split it scores.
+
 ``torch`` is imported lazily: the row assembly, the baselines and the metrics are
 pure numpy and run on a torch-less CI job.
 """
@@ -55,25 +65,36 @@ import numpy as np
 
 from .gene_ids import normalize_symbol
 from .metrics import average_precision
-from .pie_io import DEFAULT_P_ADJ_THRESHOLD, de_labels, load_de_table, unique_targets
+from .pie_io import (DE_COLUMNS, DEFAULT_P_ADJ_THRESHOLD, de_labels, load_de_table,
+                     unique_targets)
 
 __all__ = [
     "DEFAULT_MLP",
     "DEFAULT_FOLDS",
     "DEFAULT_FOLD_SEED",
+    "DEFAULT_NEIGHBORS",
+    "DEFAULT_NEIGHBOR_SEED",
+    "DEFAULT_TAU",
     "DOWNSTREAM_MODES",
+    "DOWNSTREAM_RUN_MODES",
+    "NEIGHBOR_MODE",
     "PRIOR_PROBABILITY_CLIP",
     "DownstreamRows",
     "FrequencyBaseline",
+    "NeighborReference",
     "assert_target_groups_disjoint",
+    "build_neighbor_reference",
     "build_rows",
     "compare_scores",
     "evaluate_scores",
+    "l2_normalise_rows",
     "load_de_rows",
+    "load_de_rows_restricted",
     "logit_of_probability",
     "out_of_fold_logit_prior",
     "per_target_ap",
     "permute_target_assignment",
+    "score_neighbor_rows",
     "score_rows",
     "split_masks",
     "target_context_ap",
@@ -88,6 +109,20 @@ DEFAULT_MLP = {"hidden": (128, 64), "lr": 1e-3, "epochs": 12, "patience": 3,
 #: adds the (cell line x response gene) frequency logit as a fixed offset and lets
 #: the network learn only the residual on top of it.
 DOWNSTREAM_MODES = ("plain_mlp", "frequency_residual")
+
+#: ``neighbor_frequency`` does not train anything: it corrects the *frequency*
+#: baseline with the response profiles of the most similar **training** targets.
+#: Kept out of ``DOWNSTREAM_MODES`` because ``train_mlp`` must reject it.
+NEIGHBOR_MODE = "neighbor_frequency"
+#: Modes the CLI accepts (the two trainable ones plus the validation-only one).
+DOWNSTREAM_RUN_MODES = DOWNSTREAM_MODES + (NEIGHBOR_MODE,)
+
+#: Fixed first-round neighbour settings. They are *not* tuned on the validation
+#: split: K, tau, the similarity (cosine over ``dataset.X``), the response table and
+#: the swap seed are chosen before the numbers are looked at.
+DEFAULT_NEIGHBORS = 16
+DEFAULT_TAU = 4.0
+DEFAULT_NEIGHBOR_SEED = 42
 
 #: Probability clip applied before the logit transform. ``logit(0)`` is ``-inf`` and
 #: ``logit(1)`` is ``+inf``, so a boundary probability is *interpreted as the clipped
@@ -228,6 +263,92 @@ def load_de_rows(de_tables: dict, max_rows: int | None = None, loader=None,
         "per_context": per_context,
         "label_rule": {"p_adj_threshold": float(p_adj_threshold),
                        "min_abs_log2fc": min_abs_log2fc},
+    }
+
+
+def load_de_rows_restricted(de_tables: dict, allowed_targets, *,
+                            p_adj_threshold: float = DEFAULT_P_ADJ_THRESHOLD,
+                            min_abs_log2fc: float | None = None,
+                            batch_size: int = 1_000_000, loader=None) -> dict:
+    """Stream the DE tables and keep only rows of ``allowed_targets``.
+
+    Why not ``load_de_rows(max_rows=...)``: that helper reads the **first row group**
+    only, and PIE files are ordered by perturbation, so a capped read is a sample of a
+    handful of targets and cannot support a comparison. This reader walks every row
+    group in batches and drops the other targets **before** a count, a score or a
+    metric exists -- a validation-only run never even materialises a test-target row.
+
+    ``loader`` is for tests: ``(path, context)`` yielding dict-of-arrays batches with
+    the :data:`cofi_gene.pie_io.DE_COLUMNS`.
+    """
+    if not de_tables:
+        raise ValueError("no DE tables given; downstream needs at least one context")
+    allowed = {normalize_symbol(str(value)) for value in allowed_targets}
+    if not allowed:
+        raise ValueError("load_de_rows_restricted needs at least one allowed target")
+    allowed_array = np.asarray(sorted(allowed), dtype=object)
+    if loader is None:
+        def loader(path, name):          # noqa: ANN001 - local default reader
+            import pyarrow.parquet as pq
+
+            parquet = pq.ParquetFile(path)
+            for batch in parquet.iter_batches(batch_size=int(batch_size),
+                                              columns=list(DE_COLUMNS)):
+                yield batch.to_pydict()
+
+    collected = {key: [] for key in ("target", "feature", "context", "ref_mean", "label")}
+    per_context: dict = {}
+    contexts = tuple(sorted(de_tables))
+    rows_scanned = rows_kept = 0
+    for name in contexts:
+        scanned = kept = positive = 0
+        targets_seen: set[str] = set()
+        for data in loader(str(de_tables[name]), name):
+            table = {column: np.asarray(data[column]) for column in DE_COLUMNS}
+            labels = de_labels(table, p_adj_threshold, min_abs_log2fc)
+            # Normalise the *unique* targets only: a PIE file has orders of magnitude
+            # fewer targets than rows, so the symbol work stays cheap.
+            unique, inverse = np.unique(table["target"], return_inverse=True)
+            normalised = np.asarray([normalize_symbol(str(value)) for value in unique],
+                                    dtype=object)
+            keep = np.isin(normalised, allowed_array)[inverse]
+            scanned += int(labels.size)
+            if not keep.any():
+                continue
+            kept += int(keep.sum())
+            positive += int(labels[keep].sum())
+            targets_seen.update(str(value) for value in table["target"][keep])
+            collected["target"].append(table["target"][keep])
+            collected["feature"].append(table["feature"][keep])
+            collected["ref_mean"].append(np.asarray(table["ref_mean"][keep], dtype=np.float32))
+            collected["label"].append(labels[keep])
+            collected["context"].append(np.asarray([name] * int(keep.sum()), dtype=object))
+        rows_scanned += scanned
+        rows_kept += kept
+        per_context[name] = {
+            "source": str(de_tables[name]),
+            "n_rows_scanned": scanned, "n_rows_kept": kept,
+            "n_positive": positive,
+            "positive_rate": (positive / kept) if kept else None,
+            "n_targets": len(targets_seen),
+            "n_targets_allowed": int(allowed_array.size),
+            "reader": "pyarrow iter_batches, dropped before any statistic",
+        }
+    if rows_kept == 0:
+        raise ValueError("no row of an allowed (train/val) target survived in "
+                         f"{list(de_tables)}; check the target symbols and the label rule")
+    return {
+        "target": np.concatenate(collected["target"]),
+        "feature": np.concatenate(collected["feature"]),
+        "context": np.concatenate(collected["context"]),
+        "ref_mean": np.concatenate(collected["ref_mean"]),
+        "label": np.concatenate(collected["label"]),
+        "contexts": contexts,
+        "per_context": per_context,
+        "label_rule": {"p_adj_threshold": float(p_adj_threshold),
+                       "min_abs_log2fc": min_abs_log2fc},
+        "filter": {"allowed_targets": int(allowed_array.size),
+                   "rows_scanned": int(rows_scanned), "rows_kept": int(rows_kept)},
     }
 
 
@@ -548,6 +669,194 @@ def permute_target_assignment(rows: DownstreamRows, mask, seed: int = 42) -> np.
     return permuted
 
 
+# ------------------------------------------- neighbour-corrected frequency baseline
+@dataclass(frozen=True)
+class NeighborReference:
+    """Training-side material of the neighbour correction (query labels never enter).
+
+    ``baseline`` is the reported frequency baseline, fitted on every training row.
+    ``profiles[c]`` is ``[n_targets, n_genes]`` with ``positive_count / observed_count``
+    per (target, response) cell and ``nan`` where the pair was never measured;
+    ``targets[c]`` holds the reference target ids of that cell line **in ascending
+    (stable gene-id) order**, and the similarity matrix uses exactly that order, so
+    ties are reproducible.
+    """
+
+    baseline: FrequencyBaseline
+    feature_norm: np.ndarray
+    targets: dict
+    profiles: dict
+    smoothing: float
+    stats: dict
+
+    def context_targets(self, context: int) -> np.ndarray | None:
+        return self.targets.get(int(context))
+
+
+def l2_normalise_rows(matrix) -> np.ndarray:
+    """Rows scaled to unit L2 norm (float64); a zero-norm row stays all-zero.
+
+    Cosine similarity is a dot product of these rows, so a zero query vector gets
+    similarity 0 with every candidate -- it can only lose weight, never gain a
+    neighbour.
+    """
+    array = np.asarray(matrix, dtype=np.float64)
+    if array.ndim != 2:
+        raise ValueError(f"a feature matrix must be [N, D], got {array.shape}")
+    norm = np.linalg.norm(array, axis=1, keepdims=True)
+    scaled = np.zeros_like(array)
+    np.divide(array, norm, out=scaled, where=norm > 0)
+    return scaled
+
+
+def build_neighbor_reference(train_rows: DownstreamRows, features,
+                             smoothing: float = 2.0) -> NeighborReference:
+    """Response spectra of the training targets, one table per cell line.
+
+    ``train_rows`` must hold training rows only. The reported frequency baseline is
+    fitted here with :meth:`FrequencyBaseline.fit` on an all-true mask (same counts,
+    same two pseudo-counts of shrinkage -- no second smoothing implementation), and
+    each ``(target, cell line, response)`` cell becomes ``positive_count /
+    observed_count``: one positive -> 1, one negative -> 0, one of each -> 0.5, never
+    measured -> ``nan``. ``features`` is ``dataset.X`` in the project gene order and
+    is only L2-normalised; NaN/Inf is rejected instead of being turned into a zero
+    vector.
+    """
+    if len(train_rows) == 0:
+        raise ValueError("build_neighbor_reference needs at least one training row")
+    n_genes = len(train_rows.gene_ids)
+    matrix = _as_matrix(features, n_genes, "feature")     # rejects NaN/Inf
+    feature_norm = l2_normalise_rows(matrix)
+    baseline = FrequencyBaseline.fit(train_rows, np.ones(len(train_rows), dtype=bool),
+                                     smoothing=smoothing)
+    targets: dict = {}
+    profiles: dict = {}
+    for context in range(len(train_rows.contexts)):
+        cell = train_rows.context_index == context
+        if not cell.any():
+            continue
+        context_targets = np.unique(train_rows.target_index[cell])   # ascending, stable
+        position = np.searchsorted(context_targets, train_rows.target_index[cell])
+        # Flat bincount instead of np.add.at: the DE table has tens of millions of
+        # rows, and one cell index per (target, response) pair sums duplicates.
+        flat = (position.astype(np.int64) * n_genes
+                + train_rows.response_index[cell].astype(np.int64))
+        cells = int(context_targets.size) * n_genes
+        observed_count = np.bincount(flat, minlength=cells).reshape(
+            context_targets.size, n_genes)
+        positive_count = np.bincount(flat,
+                                     weights=train_rows.label[cell].astype(np.float64),
+                                     minlength=cells).reshape(context_targets.size, n_genes)
+        block = np.full((context_targets.size, n_genes), np.nan, dtype=np.float32)
+        measured = observed_count > 0
+        # ``where=`` keeps the pre-filled nan in every unmeasured cell; dividing by a
+        # zero count (or replacing nan by 0 first) would turn "not measured" into a
+        # negative vote.
+        np.divide(positive_count, observed_count.astype(np.float64, copy=False),
+                  out=block, where=measured)
+        targets[context] = context_targets
+        profiles[context] = block
+    stats = {
+        "n_train_rows": int(len(train_rows)),
+        "n_genes": int(n_genes),
+        "smoothing": float(smoothing),
+        "contexts": {
+            train_rows.contexts[context]: {
+                "n_reference_targets": int(targets[context].size),
+                "n_measured_cells": int(np.isfinite(profiles[context]).sum()),
+            }
+            for context in sorted(targets)
+        },
+    }
+    return NeighborReference(baseline=baseline, feature_norm=feature_norm,
+                             targets=targets, profiles=profiles,
+                             smoothing=float(smoothing), stats=stats)
+
+
+def _top_neighbors(similarity, k: int):
+    """Highest-cosine candidates and ``max(cosine, 0) ** 2`` weights (not renormalised).
+
+    ``argsort`` is stable and the reference columns are in ascending target-id order,
+    so equal similarities are broken by that fixed order. Lower weights are not
+    scaled up: a query with few or weak neighbours moves less than a strong one.
+    """
+    similarity = np.asarray(similarity, dtype=np.float64)
+    if similarity.ndim != 2:
+        raise ValueError(f"similarity must be [Q, N_ref], got {similarity.shape}")
+    take = min(int(k), similarity.shape[1])
+    order = np.argsort(-similarity, axis=1, kind="stable")[:, :take]
+    cosine = np.take_along_axis(similarity, order, axis=1)
+    return order, np.square(np.maximum(cosine, 0.0))
+
+
+def score_neighbor_rows(reference: NeighborReference, val_rows: DownstreamRows, *,
+                        query_target_index=None, k: int = DEFAULT_NEIGHBORS,
+                        tau: float = DEFAULT_TAU, batch_size: int = 8192):
+    """``(p, n, support)`` for the evaluation rows, in ``val_rows`` order.
+
+    ``p`` is :meth:`FrequencyBaseline.score` on these rows, ``n`` adds the neighbours'
+    measured responses on top of that same ``p``, and ``support`` is the summed weight
+    of the neighbours that actually measured the row's response. ``query_target_index``
+    changes **only** which target vector is used for retrieval (that is how the
+    shuffled-target control ``S`` is built); the evaluated target ids, responses, cell
+    lines and row order always come from ``val_rows``.
+
+    Neighbours are retrieved once per ``(query target, cell line)`` -- never per
+    response -- and rows are processed in batches, so the temporary neighbour array is
+    ``[batch_size, k]`` instead of ``[n_queries, k, n_genes]``.
+    """
+    if int(k) < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    if float(tau) <= 0.0:
+        # tau == 0 would divide by zero exactly at the "no usable neighbour" case.
+        raise ValueError(f"tau must be > 0, got {tau}")
+    if int(batch_size) < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    p = reference.baseline.score(val_rows).astype(np.float64)
+    n = p.copy()
+    support = np.zeros(len(val_rows), dtype=np.float64)
+    if len(val_rows) == 0:
+        return p, n, support
+    query = (val_rows.target_index if query_target_index is None
+             else np.asarray(query_target_index, dtype=np.int64).reshape(-1))
+    if query.size != len(val_rows):
+        raise ValueError(f"query_target_index must have {len(val_rows)} entries, "
+                         f"got {query.size}")
+    if int(query.min()) < 0 or int(query.max()) >= reference.feature_norm.shape[0]:
+        raise ValueError("query_target_index points outside the feature matrix")
+
+    for context in np.unique(val_rows.context_index):
+        context = int(context)
+        row_index = np.flatnonzero(val_rows.context_index == context)
+        context_targets = reference.context_targets(context)
+        if context_targets is None or context_targets.size == 0:
+            continue                       # no bank here: the prediction stays exactly P
+        query_targets = np.unique(query[row_index])
+        overlap = np.intersect1d(query_targets, context_targets)
+        if overlap.size:
+            raise ValueError(
+                "training and validation targets overlap in the reference bank "
+                f"({overlap[:5].tolist()}); refusing to score a self-retrieving target")
+        similarity = (reference.feature_norm[query_targets]
+                      @ reference.feature_norm[context_targets].T)
+        order, weight = _top_neighbors(similarity, k)
+        position = np.searchsorted(query_targets, query[row_index])
+        profiles = reference.profiles[context]
+        for start in range(0, row_index.size, int(batch_size)):
+            vi = row_index[start:start + int(batch_size)]
+            rows_position = position[start:start + int(batch_size)]
+            neighbour = order[rows_position]                  # [B, K]
+            rows_weight = weight[rows_position]               # [B, K]
+            response = val_rows.response_index[vi]
+            local = profiles[neighbour, response[:, None]]     # [B, K]
+            measured = np.isfinite(local)
+            denominator = np.sum(rows_weight * measured, axis=1, dtype=np.float64)
+            hit = np.sum(rows_weight * np.where(measured, local, 0.0), axis=1,
+                         dtype=np.float64)
+            support[vi] = denominator
+            # denominator == 0 returns ``p`` exactly: the numerator is 0 as well.
+            n[vi] = p[vi] + (hit - denominator * p[vi]) / (float(tau) + denominator)
+    return p, n, support
 # ----------------------------------------------------------------------- metrics
 def _target_name(rows: DownstreamRows, index: int) -> str:
     return str(rows.gene_ids[int(index)])

@@ -29,6 +29,15 @@ the training targets (fixed folds, shared by every model and MLP seed) and the
 full-training fit on validation/test, and the residual's last layer starts at zero
 so epoch 0 reproduces the baseline. ``plain_mlp`` (the default) is unchanged.
 
+``--downstream-mode neighbor_frequency`` is a **validation-only** diagnostic with no
+trained parameters: it corrects the frequency baseline with the response spectra of
+the nearest training targets (cosine over ``dataset.X``) and prints P / N / S, where
+``S`` repeats N with the validation targets' query vectors deranged. It needs no
+checkpoint, never touches ``resolve_end_pair``/``train_mlp``/the matrix runner and
+never scores the test split; only train and val rows have to exist. Test-target rows
+are dropped while streaming the parquet, and ``--max-rows`` is refused because it
+reads a single (target-ordered) row group.
+
 Leakage guards that run before anything is trained:
 
 * rows are grouped by perturbation target and the three groups must be disjoint
@@ -50,12 +59,15 @@ if str(ROOT / "src") not in sys.path:  # allow running without installation
     sys.path.insert(0, str(ROOT / "src"))
 
 from cofi_gene.downstream import (DEFAULT_FOLDS, DEFAULT_FOLD_SEED,  # noqa: E402
-                                  DEFAULT_MLP, DOWNSTREAM_MODES, PRIOR_PROBABILITY_CLIP,
+                                  DEFAULT_MLP, DEFAULT_NEIGHBORS, DEFAULT_NEIGHBOR_SEED,
+                                  DEFAULT_TAU, DOWNSTREAM_MODES, DOWNSTREAM_RUN_MODES,
+                                  NEIGHBOR_MODE, PRIOR_PROBABILITY_CLIP,
                                   FrequencyBaseline, assert_target_groups_disjoint,
-                                  build_rows, compare_scores, evaluate_scores,
-                                  load_de_rows, out_of_fold_logit_prior, per_target_ap,
-                                  permute_target_assignment, score_rows, split_masks,
-                                  train_mlp)
+                                  build_neighbor_reference, build_rows, compare_scores,
+                                  evaluate_scores, load_de_rows, load_de_rows_restricted,
+                                  out_of_fold_logit_prior, per_target_ap,
+                                  permute_target_assignment, score_neighbor_rows,
+                                  score_rows, split_masks, train_mlp)
 from cofi_gene.manifest import (git_commit, sha256_file,  # noqa: E402
                                 utc_timestamp, write_json_atomic)
 
@@ -95,7 +107,10 @@ def _dataset_digest(directory) -> str | None:
 
 def _mode_suffix(args) -> str:
     """Run-name suffix so a residual run never looks like a plain-MLP run."""
-    return "" if args.downstream_mode == "plain_mlp" else f"_{_MODE_ABBR[args.downstream_mode]}"
+    mode = args.downstream_mode
+    if mode == "plain_mlp":
+        return ""
+    return f"_{_MODE_ABBR[mode]}"
 
 
 def _parse_de(items) -> dict[str, str]:
@@ -317,6 +332,193 @@ def _prepare(plan: dict, args, de_tables: dict, p_adj_threshold: float,
     return {"dataset": dataset, "flat": flat, "rows": rows, "masks": masks,
             "prior": prior}
 
+
+def _prepare_neighbor_rows(plan: dict, args, de_tables: dict, p_adj_threshold: float,
+                           min_abs_log2fc) -> dict:
+    """Dataset plus the train/val rows of a validation-only neighbour run.
+
+    Test-target rows are dropped **while streaming** the parquet
+    (:func:`cofi_gene.downstream.load_de_rows_restricted`), so the reference table,
+    the frequency, the neighbour arrays and the metric arrays never see one. Only
+    ``train`` and ``val`` must be non-empty; a file without a single test row is
+    perfectly valid here, which is why this mode cannot reuse ``_prepare`` (that one
+    requires a non-empty test group because ``_run_one`` scores it).
+
+    ``--max-rows`` is refused for this mode: it reads one row group, and a
+    target-ordered PIE file would leave a biased handful of targets.
+    """
+    import numpy as np
+
+    from cofi_gene.dataset import CoFiDataset
+
+    dataset = CoFiDataset.load(plan["dataset"])
+    dataset.validate()
+    splits = dataset.target_splits
+    allowed = list(splits.get("train", ())) + list(splits.get("val", ()))
+    flat = load_de_rows_restricted(
+        de_tables, allowed, p_adj_threshold=p_adj_threshold,
+        min_abs_log2fc=min_abs_log2fc,
+        batch_size=int(args.neighbor_stream_batch))
+    rows = build_rows(flat, dataset.gene_ids, splits)
+    if len(rows) == 0:
+        raise ValueError("no DE row survives the graph-coverage filter; check the gene "
+                         "order before scoring anything")
+    masks = split_masks(rows, splits)
+    assert_target_groups_disjoint(rows, masks)
+    if masks["test"].any():                     # pragma: no cover - defensive
+        raise RuntimeError("a test-target row survived the streaming filter")
+    if not masks["train"].any() or not masks["val"].any():
+        raise ValueError("neighbor_frequency needs at least one train and one val row "
+                         "(a test split is not required)")
+    return {"dataset": dataset, "rows": rows, "masks": masks, "flat": flat,
+            "train_rows": rows.subset(masks["train"]),
+            "val_rows": rows.subset(masks["val"])}
+
+
+def _write_neighbor_run(payload: dict, out_dir: Path, run_name: str, plan: dict) -> int:
+    """Persist one validation-only neighbour run and print its three columns."""
+    run_dir = out_dir / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload["run_dir"] = str(run_dir)
+    write_json_atomic(run_dir / "metrics.json", payload)
+    write_json_atomic(run_dir / "config.json", {"cli": plan})
+
+    def macro(name):
+        block = payload["val"].get(name)
+        value = None if not block else block.get("macro_target_ap")
+        return "n/a" if value is None else f"{value:.4f}"
+
+    print(f"[downstream] {run_name}: P={macro('P')} N={macro('N')} S={macro('S')} "
+          f"(val rows {payload['val']['P']['n_rows']}, "
+          f"targets {payload['val']['P']['n_targets_scored']}, "
+          f"support0 {payload['support']['fraction_zero']:.3f})", flush=True)
+    for key in ("N_minus_P", "N_minus_S"):
+        entry = payload["comparisons"].get(key)
+        if entry and entry.get("macro_ap_delta") is not None:
+            print(f"[downstream]   {key}: macro Δ={entry['macro_ap_delta']:+.4f} "
+                  f"median Δ={entry['median_delta']:+.4f} "
+                  f"up={entry['n_up']}/{entry['n_targets']}", flush=True)
+    print(f"[downstream] wrote {run_dir / 'metrics.json'}", flush=True)
+    return 0
+
+
+def run_neighbor_validation(plan: dict, args, de_tables: dict, p_adj_threshold: float,
+                            min_abs_log2fc, out_dir: Path, run_name: str) -> int:
+    """Validation-only P / N / S comparison of the neighbour-corrected frequency.
+
+    ``P`` is ``FrequencyBaseline`` fitted on the training rows, ``N`` corrects that
+    same prior with the nearest **training** targets' measured responses, and ``S``
+    repeats ``N`` with the validation targets' query vectors deranged among
+    themselves. Nothing is trained, no checkpoint is read and the test split is never
+    scored.
+    """
+    import numpy as np
+
+    prepared = _prepare_neighbor_rows(plan, args, de_tables, p_adj_threshold,
+                                      min_abs_log2fc)
+    dataset = prepared["dataset"]
+    rows, masks = prepared["rows"], prepared["masks"]
+    train_rows, val_rows = prepared["train_rows"], prepared["val_rows"]
+    reference = build_neighbor_reference(train_rows,
+                                         np.asarray(dataset.X, dtype=np.float32),
+                                         smoothing=2.0)
+    k, tau = int(args.neighbors), float(args.neighbor_tau)
+    batch = int(args.neighbor_batch_size)
+    p, n, support = score_neighbor_rows(reference, val_rows, k=k, tau=tau,
+                                        batch_size=batch)
+
+    swapped = None
+    swap_block = {"seed": int(args.neighbor_swap_seed), "status": "not computed"}
+    if np.unique(val_rows.target_index).size >= 2:
+        permuted = permute_target_assignment(val_rows,
+                                             np.ones(len(val_rows), dtype=bool),
+                                             seed=int(args.neighbor_swap_seed))
+        _, swapped, _ = score_neighbor_rows(reference, val_rows,
+                                            query_target_index=permuted, k=k, tau=tau,
+                                            batch_size=batch)
+        swap_block = {"seed": int(args.neighbor_swap_seed), "status": "applied",
+                      "kind": "permute_target_assignment over validation targets"}
+    else:
+        swap_block["reason"] = "fewer than two validation targets"
+
+    def comparison(candidate, baseline_scores) -> dict:
+        block = compare_scores(val_rows, candidate, baseline_scores)
+        candidate_macro = block.get("macro_ap_candidate")
+        baseline_macro = block.get("macro_ap_baseline")
+        block["macro_ap_delta"] = (None if candidate_macro is None or baseline_macro is None
+                                   else float(candidate_macro - baseline_macro))
+        return block
+
+    payload: dict = {
+        "run_name": run_name,
+        "model": NEIGHBOR_MODE,
+        "downstream_mode": NEIGHBOR_MODE,
+        "embedding_source": "b0",
+        "evaluation_split": "val",
+        "metric": "macro_target_ap_val",      # deliberately not the test metric
+        "test": None,                          # this mode never scores the test split
+        "seed": int(args.neighbor_swap_seed),
+        "created_at": utc_timestamp(),
+        "git_commit": git_commit(),
+        "config": {
+            "retrieval": "cosine over dataset.X (L2-normalised rows, zero rows stay zero)",
+            "k": k, "tau": tau, "row_batch_size": batch,
+            "prior": "FrequencyBaseline.fit(train rows, smoothing=2.0)",
+            "reference_bank": "training targets with >= 1 observation in that cell line",
+            "missing_observations": "nan -> abstain (never counted as a negative vote)",
+            "swap_seed": int(args.neighbor_swap_seed),
+        },
+        "dataset": {"processed_dir": plan["dataset"],
+                    "dataset_sha256": _dataset_digest(plan["dataset"]),
+                    "num_nodes": dataset.num_nodes,
+                    "num_features": dataset.num_features},
+        "label_rule": plan["label_rule"],
+        "filter": prepared["flat"].get("filter"),
+        "per_context_rows": prepared["flat"].get("per_context"),
+        "coverage": {**rows.stats},
+    }
+    payload["val"] = {
+        "P": evaluate_scores(val_rows, p),
+        "N": evaluate_scores(val_rows, n),
+        "S": None if swapped is None else evaluate_scores(val_rows, swapped),
+    }
+    payload["support"] = {
+        "k": k,
+        "n_rows": int(support.size),
+        "fraction_zero": float((support == 0).mean()) if support.size else None,
+        "fraction_equal_prior": float((n == p).mean()) if support.size else None,
+        "median": float(np.median(support)) if support.size else None,
+        "p90": float(np.quantile(support, 0.9)) if support.size else None,
+        "max": float(support.max()) if support.size else None,
+    }
+    payload["comparisons"] = {"N_minus_P": comparison(n, p)}
+    if swapped is not None:
+        payload["comparisons"]["N_minus_S"] = comparison(n, swapped)
+    payload["reference"] = reference.stats
+    payload["swap"] = swap_block
+    payload["target_split"] = {
+        "n_train_targets": int(np.unique(train_rows.target_index).size),
+        "n_val_targets": int(np.unique(val_rows.target_index).size),
+        "n_val_rows": int(len(val_rows)),
+        "scored_targets": int(payload["val"]["P"]["n_targets_scored"]),
+        "n_genes": int(len(rows.gene_ids)),
+        "n_contexts": len(rows.contexts),
+        "test_rows_used": 0,
+    }
+    payload["notes"] = [
+        "validation-only: no MLP is trained, no checkpoint is read and the test split "
+        "is never scored",
+        "P is FrequencyBaseline on training rows only; N adds the neighbours' measured "
+        "responses on top of the same P (support 0 returns P exactly)",
+        "S repeats N with the validation targets' query vectors deranged: same rows, "
+        "same bank, same frequency and same metric groups",
+        "unmeasured (target, response) cells are NaN and abstain; they are never "
+        "counted as negatives",
+        "retrieval uses dataset.X (B0); --controls and --target-source/--response-source "
+        "do not apply to this mode",
+        "this record is validation-only and cannot be reused by a test-split --resume",
+    ]
+    return _write_neighbor_run(payload, out_dir, run_name, plan)
 
 def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoint=None,
              response_checkpoint=None) -> dict:
@@ -757,11 +959,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="target permutations averaged by the permutation control")
     parser.add_argument("--no-frequency-baseline", action="store_true",
                         help="skip the training-fold DE frequency baseline")
-    parser.add_argument("--downstream-mode", choices=DOWNSTREAM_MODES,
+    parser.add_argument("--downstream-mode", choices=DOWNSTREAM_RUN_MODES,
                         default="plain_mlp",
-                        help="plain_mlp (default, the historical MLP) or "
-                             "frequency_residual (fixed out-of-fold frequency prior "
-                             "+ residual MLP; epoch 0 == the baseline)")
+                        help="plain_mlp (default, the historical MLP), "
+                             "frequency_residual (fixed prior + residual MLP) or "
+                             "neighbor_frequency (validation-only: frequency prior "
+                             "corrected by the responses of similar training targets)")
     parser.add_argument("--prior-folds", type=int, default=DEFAULT_FOLDS,
                         help="frequency_residual: folds for the out-of-fold training "
                              "prior (capped at the number of training targets)")
@@ -771,6 +974,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prior-smoothing", type=float, default=2.0,
                         help="frequency_residual: pseudo-counts of the shrinkage "
                              "(same formula as the reported frequency baseline)")
+    parser.add_argument("--neighbors", type=int, default=DEFAULT_NEIGHBORS,
+                        help="neighbor_frequency: K nearest training targets "
+                             f"(default {DEFAULT_NEIGHBORS}, fixed for this round)")
+    parser.add_argument("--neighbor-tau", type=float, default=DEFAULT_TAU,
+                        help="neighbor_frequency: prior weight tau "
+                             f"(default {DEFAULT_TAU}, fixed for this round)")
+    parser.add_argument("--neighbor-swap-seed", type=int, default=DEFAULT_NEIGHBOR_SEED,
+                        help="neighbor_frequency: seed of the derangement that builds "
+                             f"the shuffled-target control S (default {DEFAULT_NEIGHBOR_SEED})")
+    parser.add_argument("--neighbor-batch-size", type=int, default=8192,
+                        help="neighbor_frequency: evaluation rows scored per batch "
+                             "(the temporary neighbour array is [batch, k])")
+    parser.add_argument("--neighbor-stream-batch", type=int, default=1_000_000,
+                        help="neighbor_frequency: parquet rows read per pyarrow batch " 
+                             "while dropping non-train/val targets")
     parser.add_argument("--epochs", type=int, default=DEFAULT_MLP["epochs"])
     parser.add_argument("--batch-size", type=int, default=DEFAULT_MLP["batch_size"])
     parser.add_argument("--hidden", nargs="+", type=int,
@@ -805,9 +1023,13 @@ def main(argv: list[str] | None = None) -> int:
                        if label_rule.get("p_adj_threshold") is not None else 0.05)
     min_abs_log2fc = label_rule.get("min_abs_log2fc")
     out_dir = Path(args.out_dir)
-    run_name = args.run_name or (
-        f"m6_{args.target_source}_target_{args.response_source}_response_seed{args.seed}"
-        f"{_mode_suffix(args)}")
+    if args.downstream_mode == NEIGHBOR_MODE:
+        run_name = args.run_name or (
+            f"m6n_neighbor_val_k{int(args.neighbors)}_seed{int(args.neighbor_swap_seed)}")
+    else:
+        run_name = args.run_name or (
+            f"m6_{args.target_source}_target_{args.response_source}_response_seed{args.seed}"
+            f"{_mode_suffix(args)}")
     prior_plan = None
     if args.downstream_mode == "frequency_residual":
         prior_plan = {"n_folds": int(args.prior_folds),
@@ -837,6 +1059,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.downstream_mode == "frequency_residual" and args.no_frequency_baseline:
         parser.error("--no-frequency-baseline conflicts with "
                      "--downstream-mode frequency_residual: the prior is the baseline")
+    if args.downstream_mode == NEIGHBOR_MODE:
+        if args.checkpoint or args.response_checkpoint:
+            parser.error("neighbor_frequency reads no checkpoint: retrieval uses "
+                         "dataset.X (B0). Drop --checkpoint/--response-checkpoint")
+        if args.target_source != "b0":
+            parser.error("neighbor_frequency retrieves with dataset.X; pass "
+                         "--target-source b0")
+        if args.models or args.frozen_from:
+            parser.error("neighbor_frequency is validation-only; drop "
+                         "--models/--frozen-from")
+        if args.no_frequency_baseline:
+            parser.error("neighbor_frequency corrects the frequency baseline, so "
+                         "--no-frequency-baseline cannot apply")
+        if int(args.neighbors) < 1:
+            parser.error("--neighbors must be >= 1")
+        if float(args.neighbor_tau) <= 0.0:
+            parser.error("--neighbor-tau must be > 0 (support 0 must return the prior)")
+        if int(args.neighbor_batch_size) < 1:
+            parser.error("--neighbor-batch-size must be >= 1")
+        if int(args.neighbor_stream_batch) < 1:
+            parser.error("--neighbor-stream-batch must be >= 1")
+        if args.max_rows is not None:
+            parser.error("--max-rows reads a single parquet row group, and PIE tables "
+                         "are ordered by target: it is not a representative sample. "
+                         "neighbor_frequency streams the tables and drops the "
+                         "non-train/val targets instead")
+        plan["neighbor"] = {
+            "k": int(args.neighbors), "tau": float(args.neighbor_tau),
+            "swap_seed": int(args.neighbor_swap_seed),
+            "embedding_source": "b0",
+            "retrieval": "cosine over dataset.X (B0 features)",
+            "batch_size": int(args.neighbor_batch_size),
+            "stream_batch": int(args.neighbor_stream_batch),
+            "split": "val", "scores_test": False}
+        plan["out_dir"] = str(out_dir / run_name)
     if args.prior_folds < 2:
         parser.error("--prior-folds must be >= 2")
     if args.prior_smoothing <= 0:
@@ -846,6 +1103,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not de_tables:
         parser.error("no DE tables: pass --de CONTEXT=PATH or --config configs/data.yaml")
+    if args.downstream_mode == NEIGHBOR_MODE:
+        return run_neighbor_validation(plan, args, de_tables, p_adj_threshold,
+                                       min_abs_log2fc, out_dir, run_name)
     if args.models:
         if not args.frozen_from:
             parser.error("--models needs --frozen-from (the stage-1 output directory)")

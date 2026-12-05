@@ -449,4 +449,184 @@ def test_matrix_summary_is_json_serialisable_and_renders():
     assert "| frequency baseline | — | 0.3200 | — |" in markdown
 
 
+# ------------------------------------------------ neighbour-corrected frequency
+def test_neighbor_scores_match_the_hand_computed_weighted_mean():
+    """A: support/hit are hand-checked; support 0 returns exactly P."""
+    from dataclasses import replace
 
+    from cofi_gene.downstream import (FrequencyBaseline, build_neighbor_reference,
+                                      score_neighbor_rows)
+
+    # G0 = query target (val); G1/G2 = training targets; G3..G5 = responses.
+    # G1 measured G3 twice (one positive, one negative) -> 0.5; G2 -> 1.0.
+    # G4 was measured only by G2, G5 by nobody.
+    train = _rows(target_index=[1, 1, 2, 2],
+                  response_index=[3, 3, 3, 4],
+                  context_index=[0, 0, 0, 0],
+                  label=[1, 0, 1, 1],
+                  gene_ids=("G0", "G1", "G2", "G3", "G4", "G5"))
+    val = _rows(target_index=[0, 0, 0], response_index=[3, 4, 5],
+                context_index=[0, 0, 0], label=[1, 0, 1],
+                gene_ids=train.gene_ids)
+    features = np.zeros((6, 2), dtype=np.float32)
+    features[[0, 1, 2], 0] = 1.0            # query and both references: cosine 1
+    reference = build_neighbor_reference(train, features, smoothing=2.0)
+
+    assert reference.targets[0].tolist() == [1, 2]          # stable ascending order
+    assert reference.profiles[0][0, 3] == pytest.approx(0.5)
+    assert reference.profiles[0][1, 3] == pytest.approx(1.0)
+    assert np.isnan(reference.profiles[0][0, 4])            # G1 never measured G4
+    assert np.isnan(reference.profiles[0][0, 5])            # nobody measured G5
+
+    # Hand-set prior so the arithmetic is checkable: P = 0.25 for all three genes.
+    positives = np.zeros((1, 6))
+    totals = np.zeros((1, 6))
+    priors = np.zeros(1)
+    positives[0, [3, 4, 5]] = 1.0
+    totals[0, [3, 4, 5]] = 6.0
+    priors[0] = 0.5
+    hand = replace(reference, baseline=FrequencyBaseline(
+        positives, totals, priors, smoothing=2.0, n_genes=6))
+
+    p, n, support = score_neighbor_rows(hand, val, k=2, tau=4.0)
+    assert p.tolist() == pytest.approx([0.25, 0.25, 0.25])
+    # G3: both neighbours measured it -> support 2, hit 0.5 + 1.0 = 1.5
+    assert support[0] == pytest.approx(2.0)
+    assert n[0] == pytest.approx((4.0 * 0.25 + 1.5) / (4.0 + 2.0))
+    # G4: only G2 measured it -> support 1, hit 1.0
+    assert support[1] == pytest.approx(1.0)
+    assert n[1] == pytest.approx((4.0 * 0.25 + 1.0) / (4.0 + 1.0))
+    # G5: unmeasured everywhere -> support 0 and N is exactly P
+    assert support[2] == 0.0
+    assert n[2] == p[2]
+
+
+def _neighbor_split(rows, train_targets=(0, 1), val_targets=(2, 3)):
+    """Train/val row tables of one in-memory dataset (targets are gene indices)."""
+    masks = {"train": np.isin(rows.target_index, list(train_targets)),
+             "val": np.isin(rows.target_index, list(val_targets))}
+    return rows.subset(masks["train"]), rows.subset(masks["val"])
+
+
+def test_neighbor_scores_ignore_validation_labels_and_other_cell_lines():
+    """B: only training rows of the queried cell line may influence a score."""
+    from dataclasses import replace
+
+    from cofi_gene.downstream import (build_neighbor_reference,
+                                      permute_target_assignment, score_neighbor_rows)
+
+    rows, features = _planted_rows()
+    train_rows, val_rows = _neighbor_split(rows)
+    reference = build_neighbor_reference(train_rows, features)
+
+    permuted = permute_target_assignment(val_rows, np.ones(len(val_rows), dtype=bool),
+                                         seed=42)
+    p, n, support = score_neighbor_rows(reference, val_rows, k=2, tau=4.0)
+    _, s, _ = score_neighbor_rows(reference, val_rows, query_target_index=permuted,
+                                  k=2, tau=4.0)
+
+    flipped = replace(val_rows, label=~val_rows.label)
+    assert not np.array_equal(flipped.label, val_rows.label)
+    p2, n2, support2 = score_neighbor_rows(reference, flipped, k=2, tau=4.0)
+    _, s2, _ = score_neighbor_rows(reference, flipped, query_target_index=permuted,
+                                   k=2, tau=4.0)
+    for first, second in ((p, p2), (n, n2), (support, support2), (s, s2)):
+        assert np.array_equal(first, second)
+
+    # Observations of the *other* cell line must not enter this cell line's spectra.
+    context0 = train_rows.context_index == 0
+    only_first = build_neighbor_reference(train_rows.subset(context0), features)
+    assert np.array_equal(reference.targets[0], only_first.targets[0])
+    assert np.array_equal(reference.profiles[0], only_first.profiles[0], equal_nan=True)
+    assert reference.stats["contexts"] and len(reference.stats["contexts"]) == 2
+
+
+def test_neighbor_row_order_and_degenerate_inputs_are_preserved():
+    """C: batch size/shuffling change nothing; zero vectors and empty banks keep P."""
+    from cofi_gene.downstream import build_neighbor_reference, score_neighbor_rows
+
+    rows, features = _planted_rows()
+    train_rows, val_rows = _neighbor_split(rows)
+    reference = build_neighbor_reference(train_rows, features)
+    direct_p, direct_n, direct_support = score_neighbor_rows(reference, val_rows,
+                                                             k=2, tau=4.0)
+
+    base = np.arange(len(val_rows))
+    order = np.concatenate([base[::-1], base[:1]])         # reversed + one duplicate
+    shuffled = type(val_rows)(target_index=val_rows.target_index[order],
+                              response_index=val_rows.response_index[order],
+                              context_index=val_rows.context_index[order],
+                              ref_mean=val_rows.ref_mean[order],
+                              label=val_rows.label[order], contexts=val_rows.contexts,
+                              gene_ids=val_rows.gene_ids, stats=val_rows.stats)
+    batched = score_neighbor_rows(reference, shuffled, k=2, tau=4.0,
+                                  batch_size=len(order))
+    single = score_neighbor_rows(reference, shuffled, k=2, tau=4.0, batch_size=1)
+    for slow, fast in zip(single, batched):
+        assert np.array_equal(slow, fast)
+    restored_p, restored_n, restored_support = batched
+    assert np.array_equal(restored_p[:len(base)][::-1], direct_p)
+    assert np.array_equal(restored_n[:len(base)][::-1], direct_n)
+    assert np.array_equal(restored_support[:len(base)][::-1], direct_support)
+    assert restored_n[-1] == direct_n[0]                  # the duplicated row
+
+    # Zero query vector -> weight 0 everywhere -> exactly P.
+    zeroed = np.array(features, copy=True)
+    zeroed[np.unique(val_rows.target_index)] = 0.0
+    zero_reference = build_neighbor_reference(train_rows, zeroed)
+    p_zero, n_zero, support_zero = score_neighbor_rows(zero_reference, val_rows, k=2,
+                                                       tau=4.0)
+    assert np.array_equal(n_zero, p_zero) and not support_zero.any()
+
+    # A cell line with no reference target: its rows keep exactly P.
+    first_only = build_neighbor_reference(train_rows.subset(train_rows.context_index == 0),
+                                          features)
+    second_only = val_rows.subset(val_rows.context_index == 1)
+    p_second, n_second, support_second = score_neighbor_rows(first_only, second_only,
+                                                             k=2, tau=4.0)
+    assert np.array_equal(n_second, p_second) and not support_second.any()
+
+
+def test_neighbor_mode_entry_runs_without_checkpoint_or_test_scoring(
+        processed_dir, synthetic_raw, tmp_path, monkeypatch):
+    """D: the CLI branch produces P/N/S without training, a checkpoint or test rows."""
+    import cofi_gene.evaluate as evaluate
+
+    def boom(*args, **kwargs):
+        raise AssertionError("neighbor_frequency must not train a model or load a "
+                             "checkpoint / build an embedding pair")
+
+    monkeypatch.setattr(cli, "train_mlp", boom)
+    monkeypatch.setattr(cli, "resolve_end_pair", boom)
+    monkeypatch.setattr(cli, "encode_embeddings", boom)
+    monkeypatch.setattr(evaluate, "load_checkpoint", boom)
+    monkeypatch.setattr(evaluate, "build_model_from_checkpoint", boom)
+
+    de_tables = {name: str(path) for name, path in synthetic_raw["de_tables"].items()}
+    out = tmp_path / "m6n"
+    argv = ["--dataset", str(processed_dir), "--target-source", "b0",
+            "--downstream-mode", "neighbor_frequency", "--neighbors", "4",
+            "--neighbor-batch-size", "8", "--out-dir", str(out)]
+    for name, path in de_tables.items():
+        argv += ["--de", f"{name}={path}"]
+    assert cli.main(argv) == 0
+
+    run_dir = out / "m6n_neighbor_val_k4_seed42"
+    payload = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert payload["metric"] == "macro_target_ap_val"
+    assert payload["evaluation_split"] == "val" and payload["test"] is None
+    assert payload["downstream_mode"] == "neighbor_frequency"
+    assert payload["embedding_source"] == "b0"
+    assert payload["config"]["k"] == 4 and payload["config"]["tau"] == pytest.approx(4.0)
+    for name in ("P", "N", "S"):
+        assert payload["val"][name] is not None
+        assert payload["val"][name]["n_targets_scored"] > 0
+    assert payload["target_split"]["scored_targets"] == \
+        payload["val"]["P"]["n_targets_scored"]
+    assert payload["target_split"]["test_rows_used"] == 0
+    assert payload["comparisons"]["N_minus_P"]["n_targets"] == \
+        payload["target_split"]["scored_targets"]
+    # the streaming reader dropped the test-target rows before any statistic
+    assert payload["filter"]["rows_kept"] < payload["filter"]["rows_scanned"]
+    # a validation-only record can never satisfy a test-split --resume
+    assert cli._reusable(run_dir, {}) is None

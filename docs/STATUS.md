@@ -71,6 +71,24 @@ B6/B7 在首次融合之前调权），因此与本轮新增的 `source_specific
 
 
 
+## 2026-12-05（续）M6 `neighbor_frequency`（验证集专用，无可训练参数）
+
+用已有 B0 特征检索**训练**目标里的相似扰动，再用这些目标已观测到的响应谱修正 DE 频率基线。本轮只交付代码 + 四个定向用例：未训练、未下载数据、未跑上游、未改 B4–B7。
+
+| 项 | 内容 |
+| --- | --- |
+| 接口 | `downstream.build_neighbor_reference(train_rows, dataset.X, smoothing=2.0)`；`downstream.score_neighbor_rows(reference, val_rows, query_target_index=None, k=16, tau=4.0, batch_size=8192)` → `(p, n, support)`，三者长度与 `val_rows` 逐行对齐 |
+| 参考谱 | 每个细胞系一张 `[训练目标 × 基因]` 表：`positive_count / observed_count`，未测为 `NaN`（`np.divide(..., where=observed>0)`），重复记录取均值；基线仍由 `FrequencyBaseline.fit(train_rows, 全真 mask, smoothing=2.0)` 给出，没有第二套平滑 |
+| 检索 | `dataset.X` 行 L2 归一化（零向量保持零，NaN/Inf 直接报错）；余弦 `max(cos,0)**2` 权重、不归一化；每个 (查询目标, 细胞系) 只检索一次 top-16，后续按响应基因取用；并列按参考目标 ID 升序打破 |
+| 打分 | `n = p + (hit − support·p)/(tau+support)`；`support=0` 精确等于 `P`；评价行按批（默认 8192）打分并写回原行位置，重复行保留；训练/验证目标重叠直接报错 |
+| 入口 | `--downstream-mode neighbor_frequency`：不需要 `--checkpoint`，不进入 `resolve_end_pair`/`train_mlp`/矩阵，不评分 test；只要求 train 与 val 非空；`--max-rows` 被拒绝（只读一个 row group、按目标排序会偏），改用 pyarrow 批读并在任何统计前丢弃非 train/val 目标 |
+| 指标 | P/N/S 每目标 macro AP、N−P、N−S、逐目标 N−P 中位数与改善目标数、`support=0` 行比例；记录 `downstream_mode`/`embedding_source=b0`/`split=val`/`k`/`tau`/计分目标数；`metric=macro_target_ap_val` 且 `test=None`，test-split `--resume` 与交付表都不会把它当作正式结果 |
+| 用例 | A 手算（support=2、hit=1.5、`N=(4·0.25+1.5)/6`；只有一个邻居测过；无人测过）；B 翻转验证标签不改变 P/N/S/support，另一细胞系的训练观测不进本细胞系谱；C 行序 + 重复行在 `batch_size=1` 与大批下逐元素一致，零查询向量与空参考细胞系都是 `N=P`；D CLI 分支（把 `train_mlp`/checkpoint 装载 monkeypatch 成抛错仍返回 P/N/S） |
+| 本机结果 | `python -m pytest -q tests/test_downstream.py -k neighbor` → **4 passed**；CLI 在 `ci_synthetic`（60 基因、16 训练 + 3 验证目标、扫描 288 行 / 保留 228 行）上：P=0.3788、N=0.4187、S=0.3798，`support=0` 占 41.7%，耗时 0.17 s、约 85 MB |
+| 结论边界 | **代码与合成用例已验收，真实 AP 未评估**：本机没有 `real_v1_1` / PIE parquet，上面的 P/N/S 只是 36 行合成面板的数值，不能当真实结论 |
+
+## M5.2 本地工程修复（2026-12-04，工单 A–H；无训练、无新模型）
+
 工单来源 [`docs/CoFi-Gene-local-agent-guide.md`](CoFi-Gene-local-agent-guide.md)。每项都先写一个在修复前失败的回归测试，
 再改实现；决策记录见 `docs/DECISIONS.md` D-036～D-042。
 
