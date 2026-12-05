@@ -25,7 +25,13 @@ def feedback_edge_table(model, x, channel: str, num_nodes: int,
                         focus_genes=None) -> dict:
     """Per-edge ``before``/``after`` weights of one feedback step.
 
-    ``model`` must be B6/B7 with :meth:`set_encoding_graphs` already called.
+    ``model`` must be B6/B7 with :meth:`set_encoding_graphs` already called. The
+    numbers come from :meth:`cofi_gene.models.UpstreamModel.feedback_edge_state`,
+    i.e. the *same* code path the training forward pass uses -- there is no second,
+    approximate scoring formula here. For ``source_specific_v2`` models the scored
+    vector is ``E_c^(1)`` (the first *fusion* round), for legacy models it is the
+    first GCN pass ``H_c^(1)``.
+
     ``gene_ids`` maps node indices back to symbols for the figure; without it the
     rows fall back to ``node<index>`` labels.
     """
@@ -33,36 +39,31 @@ def feedback_edge_table(model, x, channel: str, num_nodes: int,
     # ``scripts/*.py`` and this module stay importable on a torch-less CI job.
     import torch
 
-    from .models.feedback import feedback_weights
-    from .models.gcn import normalized_adjacency
-
     if not getattr(model, "uses_feedback", False):
         raise ValueError(f"model {getattr(model, 'name', '?')!r} has no feedback step; "
                          "only B6/B7 can export a feedback case")
     if channel not in model.channels:
         raise ValueError(f"channel {channel!r} is not used by model {model.name!r}; "
                          f"available: {model.channels}")
+    state_of = getattr(model, "feedback_edge_state", None)
+    if not callable(state_of):
+        raise ValueError("this model exposes no feedback_edge_state(); the case export "
+                         "must share the training feedback path instead of rebuilding it")
     edges = model.encoding_graphs()[channel]
-    weight = (model.encoding_weights() or {}).get(channel)
     if edges.numel() == 0:
         raise ValueError(f"channel {channel!r} has an empty encoder graph; nothing to "
                          "report")
-    # Score on the *same* adjacency the feedback forward pass uses: the model keeps
-    # the normalised training graph from set_encoding_graphs(), so rebuilding a
-    # look-alike matrix here could silently change the scores (ticket F).
-    adjacency_of = getattr(model, "encoding_adjacency", None)
-    adjacency = (adjacency_of(channel) if callable(adjacency_of)
-                 else normalized_adjacency(edges, weight, int(num_nodes)))
 
     was_training = model.training
     model.eval()
-    with torch.no_grad():
-        first = model.encoders[channel](x, adjacency)
-        scores = model.score_edges(first, edges, channel=channel)
-        updated = feedback_weights(weight, scores, model.feedback.alpha,
-                                   model.feedback.margin)
-    if was_training:
-        model.train()
+    try:
+        state = state_of(x, channel)
+    finally:
+        if was_training:
+            model.train()
+    scores = state["scores"]
+    before = state["weights_before"]
+    updated = state["weights_after"]
 
     def label(index: int) -> str:
         if gene_ids is not None and 0 <= index < len(gene_ids):
@@ -71,13 +72,6 @@ def feedback_edge_table(model, x, channel: str, num_nodes: int,
 
     source = edges[0].tolist()
     target = edges[1].tolist()
-    # ``feedback_weights`` treats a missing weight vector as "every edge weighs 1".
-    # The report must use the model's own default, otherwise an unweighted graph
-    # would claim a full-weight change on every edge (ticket F: before=after=1).
-    if weight is None:
-        before = torch.ones(updated.numel(), dtype=updated.dtype, device=updated.device)
-    else:
-        before = torch.as_tensor(weight).reshape(-1).to(updated.device)
     rows = []
     for index, (u, v) in enumerate(zip(source, target)):
         w_before = float(before[index])
@@ -93,8 +87,12 @@ def feedback_edge_table(model, x, channel: str, num_nodes: int,
     table = {
         "channel": channel,
         "model": model.name,
-        "alpha": float(model.feedback.alpha),
-        "margin": float(model.feedback.margin),
+        "implementation": state["implementation"],
+        "feedback_input": ("first_round_source_readout"
+                           if state["source_representation"] is not None
+                           else "first_pass_gcn"),
+        "alpha": float(state["alpha"]),
+        "margin": float(state["margin"]),
         "num_nodes": int(num_nodes),
         "num_encoder_edges": len(rows),
         "edges": rows,

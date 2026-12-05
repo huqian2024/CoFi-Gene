@@ -70,6 +70,9 @@ class RunRecord:
     negative_strategy: str | None = None
     misalign_cross_view: bool = False
     drop_channels: tuple[str, ...] = ()
+    #: ``legacy`` or ``source_specific_v2``: two runs with the same model *number*
+    #: but a different implementation revision are not replicates.
+    implementation: str = "legacy"
 
     @property
     def saturates_budget(self) -> bool:
@@ -89,6 +92,7 @@ class RunRecord:
             "misalign_cross_view": self.misalign_cross_view,
             "drop_channels": list(self.drop_channels),
             "split": self.split,
+            "implementation": self.implementation,
         }
 
     @property
@@ -134,6 +138,7 @@ def condition_id(condition: dict) -> str:
     channels = condition.get("drop_channels") or ()
     if channels:
         parts.append("channels=" + "+".join(str(channel) for channel in channels))
+    parts.append(f"impl={condition.get('implementation') or 'legacy'}")
     return "|".join(parts)
 
 
@@ -172,6 +177,8 @@ def _record_from_metrics(path: Path, split: str) -> RunRecord:
         # "missing" and "explicitly false" must not count as two conditions.
         misalign_cross_view=bool(misalign),
         drop_channels=tuple(protocol.get("drop_channels") or ()),
+        # Pre-Task-A records have no key at all: they are the legacy revision.
+        implementation=str(model_cfg.get("implementation") or "legacy"),
     )
 
 
@@ -387,6 +394,9 @@ def _finish_aggregate(kept: list[RunRecord], models_block: dict, channels: list[
         "epoch_caps": caps,
         "seeds": sorted({record.seed for record in kept}),
         "statuses": sorted({record.status for record in kept}),
+        # Which model revision produced each run: the same model *number* under
+        # different semantics is a different condition, not a replicate.
+        "implementations": sorted({record.implementation for record in kept}),
         "unknown_fields": unknown_fields,
     }
     def _distinct(field):
@@ -406,6 +416,10 @@ def _finish_aggregate(kept: list[RunRecord], models_block: dict, channels: list[
         warnings.append("the table mixes negative-sampling strategies")
     if len({record.misalign_cross_view for record in kept}) > 1:
         warnings.append("the table mixes the cross-view misalignment control")
+    if len({record.implementation for record in kept}) > 1:
+        warnings.append("the table mixes model implementation revisions "
+                        f"({provenance['implementations']}); a legacy and a "
+                        "source-specific run of the same model are not replicates")
 
     mixed = {
         "mixed_datasets": len(provenance["datasets"]) > 1,
@@ -416,6 +430,8 @@ def _finish_aggregate(kept: list[RunRecord], models_block: dict, channels: list[
                                            for record in kept}) > 1),
         "mixed_misalignment": len({record.misalign_cross_view
                                    for record in kept}) > 1,
+        "mixed_implementations": len({record.implementation
+                                      for record in kept}) > 1,
         "mixed_splits": len(provenance["splits"]) > 1,
         "mixed_conditions": len(conditions) > 1,
     }
@@ -467,6 +483,7 @@ def render_markdown(summary: dict) -> str:
         f"edge removal: {provenance['edge_removal_modes']} | "
         f"ratios: {provenance['edge_drop_fractions']}",
         f"- dataset hash(es): {len(provenance['datasets'])} distinct",
+        f"- model implementation(s): {provenance.get('implementations', ['legacy'])}",
         "",
         "Means are over seeds; `±` is the **sample** standard deviation (n-1).",
         "",

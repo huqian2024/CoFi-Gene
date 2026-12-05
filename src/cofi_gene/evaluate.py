@@ -22,7 +22,8 @@ from .dataset import CoFiDataset
 from .metrics import binary_summary
 
 __all__ = ["load_checkpoint", "build_model_from_checkpoint", "evaluate_checkpoint",
-           "score_split", "resolve_protocol_config", "dataset_identity"]
+           "score_split", "resolve_protocol_config", "dataset_identity",
+           "prepare_checkpoint_inputs", "checkpoint_protocol_notes"]
 
 #: Config keys that describe the *data* protocol a run was trained under. A frozen
 #: evaluation starts from these, then applies only the explicitly requested ones.
@@ -78,8 +79,15 @@ def build_model_from_checkpoint(checkpoint: dict, feature_dim: int,
                                 device: str = "cpu"):
     """Rebuild the exact B0-B7 module recorded inside a checkpoint.
 
-    Shared by frozen evaluation and the Week 7 feedback-case export so both use
-    the model's *own* recorded config instead of a hand-copied constructor call.
+    Shared by frozen evaluation, the downstream embedding export and the Week 7
+    feedback-case export, so all three use the model's *own* recorded config instead
+    of a hand-copied constructor call.
+
+    The implementation revision is dispatched from the same ``model.implementation``
+    key the trainer writes; a checkpoint without it is the legacy revision (every run
+    before 2026-12-05). ``load_state_dict`` is **strict**: weights of an unknown
+    provenance that do not match the rebuilt structure raise instead of silently
+    producing a model with missing/extra parameters.
     """
     import torch
 
@@ -89,6 +97,7 @@ def build_model_from_checkpoint(checkpoint: dict, feature_dim: int,
     if not run_config:
         raise ValueError("checkpoint has no config; cannot rebuild the model")
     model_cfg = run_config["model"]
+    implementation = model_cfg.get("implementation", "legacy")
     model = build_model(model_cfg["name"], feature_dim=feature_dim,
                         hidden_dim=int(model_cfg["hidden_dim"]),
                         num_layers=int(model_cfg["num_layers"]),
@@ -101,8 +110,17 @@ def build_model_from_checkpoint(checkpoint: dict, feature_dim: int,
                                                               False)),
                         feedback_alpha=float(model_cfg.get("feedback_alpha", 0.1)),
                         feedback_margin=float(model_cfg.get("feedback_margin", 0.5)),
+                        implementation=implementation,
                         ).to(torch.device(device))
-    model.load_state_dict(checkpoint["state_dict"])
+    try:
+        model.load_state_dict(checkpoint["state_dict"])
+    except RuntimeError as exc:
+        raise ValueError(
+            f"checkpoint state_dict does not match model {model_cfg['name']!r} "
+            f"rebuilt with implementation={implementation!r}: {exc}. The weights were "
+            "produced by a different implementation revision or structure; they are "
+            "NOT reinterpreted under the requested semantics (missing keys are never "
+            "tolerated)") from exc
     return model, run_config
 
 
@@ -226,25 +244,36 @@ def _normalise_override(value):
     return value
 
 
-def evaluate_checkpoint(dataset: CoFiDataset, checkpoint_path: str | Path,
-                        config: dict | None = None, split: str = "test",
-                        device: str = "cpu", protocol: str | None = None,
-                        edge_removal_mode: str | None = None,
-                        edge_drop_fraction: float | None = None,
-                        drop_channels=None) -> dict:
-    """Score one frozen checkpoint under the protocol it was trained with.
+def prepare_checkpoint_inputs(dataset: CoFiDataset, checkpoint,
+                              device: str = "cpu", protocol: str | None = None,
+                              edge_removal_mode: str | None = None,
+                              edge_drop_fraction: float | None = None,
+                              drop_channels=None, config: dict | None = None) -> dict:
+    """A frozen checkpoint plus *its own* data protocol, graphs and model.
 
-    ``config`` defaults to the config stored inside the checkpoint; the data
-    protocol is restored from that config and each explicitly passed argument is
-    applied on top (the output's ``overrides`` names them).
+    This is the one place that turns "a checkpoint and a dataset" into the inputs a
+    forward pass needs: the recorded config is replayed (strict masking, edge-removal
+    mode and fraction, damaged channels), the Week 5 gene shuffle is regenerated from
+    ``(num_nodes, seed)`` because it is a non-persistent buffer, and the channel
+    encodings the model may read are registered for B6/B7.
+
+    Shared by frozen evaluation (Stage 3), the M6 downstream embedding export and the
+    Week 7 feedback case, so none of them can silently score a different graph than
+    the one the checkpoint was trained on.
+
+    ``checkpoint`` may be a payload dict or a path. ``config`` overrides the stored
+    config (kept for the M5.1 public API); every explicitly passed protocol argument
+    is applied on top and named in ``overrides``.
     """
     import torch
 
     from .models import build_adjacencies
     from .perturbation import apply_data_perturbations
 
-    checkpoint = load_checkpoint(checkpoint_path, map_location=device)
-    if config is not None:   # explicit override keeps the public API of M5.1
+    source = checkpoint
+    if isinstance(checkpoint, (str, Path)):
+        checkpoint = load_checkpoint(checkpoint, map_location=device)
+    if config is not None:
         checkpoint = {**checkpoint, "config": config}
     model, run_config = build_model_from_checkpoint(checkpoint, dataset.num_features,
                                                     device=device)
@@ -257,8 +286,6 @@ def evaluate_checkpoint(dataset: CoFiDataset, checkpoint_path: str | Path,
     prepared, perturbation = apply_data_perturbations(dataset, perturb_config)
     misalignment = _restore_misalignment(model, run_config, prepared.num_nodes,
                                          perturb_config["runtime"]["seed"])
-    #: Overrides that actually change the training condition (stage 3 re-states the
-    #: same protocol explicitly; that must read as "reproduces the checkpoint").
     recorded = notes["recorded"]
     differs = sorted(key for key, value in overrides.items()
                      if key in recorded
@@ -274,26 +301,67 @@ def evaluate_checkpoint(dataset: CoFiDataset, checkpoint_path: str | Path,
     adjacencies = build_adjacencies(encode_edges, encode_weights, prepared.num_nodes)
     if getattr(model, "uses_feedback", False):
         model.set_encoding_graphs(encode_edges, encode_weights, prepared.num_nodes)
-
-    metrics = score_split(model, x, adjacencies, prepared, split)
     return {
-        "checkpoint": str(checkpoint_path),
-        "model": model.name,
-        "split": split,
+        "checkpoint": None if isinstance(source, dict) else str(source),
+        "model": model,
+        "implementation": getattr(model, "implementation", "legacy"),
+        "run_config": run_config,
+        "dataset": prepared,
+        "x": x,
+        "encode_edges": encode_edges,
+        "encode_weights": encode_weights,
+        "adjacencies": adjacencies,
+        "perturbation": perturbation,
         "protocol": perturbation["visibility_protocol"],
         "edge_removal_mode": perturbation["edge_removal_mode"],
         "edge_drop_fraction": perturbation["edge_drop_fraction"],
         "drop_channels": perturbation["drop_channels"],
         "changed": perturbation["changed"],
-        "perturbation": perturbation,
-        "visibility": perturbation["visibility"],
-        # What was restored from the checkpoint and what was asked for explicitly.
         "overrides": overrides,
         "differs_from_checkpoint": differs,
         "reproduces_checkpoint": not differs,
         "checkpoint_config": notes,
         "misalign_cross_view": misalignment,
-        "identity": dataset_identity(prepared),
+    }
+
+
+def evaluate_checkpoint(dataset: CoFiDataset, checkpoint_path: str | Path,
+                        config: dict | None = None, split: str = "test",
+                        device: str = "cpu", protocol: str | None = None,
+                        edge_removal_mode: str | None = None,
+                        edge_drop_fraction: float | None = None,
+                        drop_channels=None) -> dict:
+    """Score one frozen checkpoint under the protocol it was trained with.
+
+    ``config`` defaults to the config stored inside the checkpoint; the data
+    protocol is restored from that config and each explicitly passed argument is
+    applied on top (the output's ``overrides`` names them).
+    """
+    prepared = prepare_checkpoint_inputs(
+        dataset, checkpoint_path, device=device, protocol=protocol,
+        edge_removal_mode=edge_removal_mode, edge_drop_fraction=edge_drop_fraction,
+        drop_channels=drop_channels, config=config)
+    metrics = score_split(prepared["model"], prepared["x"], prepared["adjacencies"],
+                          prepared["dataset"], split)
+    return {
+        "checkpoint": str(checkpoint_path),
+        "model": prepared["model"].name,
+        "implementation": prepared["implementation"],
+        "split": split,
+        "protocol": prepared["protocol"],
+        "edge_removal_mode": prepared["edge_removal_mode"],
+        "edge_drop_fraction": prepared["edge_drop_fraction"],
+        "drop_channels": prepared["drop_channels"],
+        "changed": prepared["changed"],
+        "perturbation": prepared["perturbation"],
+        "visibility": prepared["perturbation"]["visibility"],
+        # What was restored from the checkpoint and what was asked for explicitly.
+        "overrides": prepared["overrides"],
+        "differs_from_checkpoint": prepared["differs_from_checkpoint"],
+        "reproduces_checkpoint": prepared["reproduces_checkpoint"],
+        "checkpoint_config": prepared["checkpoint_config"],
+        "misalign_cross_view": prepared["misalign_cross_view"],
+        "identity": dataset_identity(prepared["dataset"]),
         "metrics": metrics,
     }
 

@@ -26,9 +26,23 @@ Supervision stays graph-specific for the dual-graph fusion models: B4/B5 keep tw
 independent edge heads (one per channel, D-005) and their own per-channel BCE term.
 B4 fuses to a single ``H``; B5 keeps two source-specific ``Z_A``/``Z_B`` that are
 projected back to 128 dims and are also exposed through
-:meth:`UpstreamModel.fusion_representations` for analysis. Either way the head
-decodes the final ``[N, 128]`` embedding, so no model hides an untrained
-projection between embedding and decoder.
+:meth:`UpstreamModel.fusion_representations` for analysis.
+
+Two implementation revisions exist (``model.implementation``):
+
+``legacy`` (default, every run before 2026-12-05)
+    ``forward`` returns one shared tensor under both channel keys, so with the
+    parameter-free dot head the A and B scoring functions are literally identical.
+    B6/B7 reweight each graph from its *first-pass* GCN output, i.e. before fusion.
+
+``source_specific_v2``
+    B4-B7 read each source out separately (:class:`SourceReadout`), so the A loss
+    consumes ``E_A`` and the B loss consumes ``E_B``, and ``encode()`` returns
+    ``E_A + E_B`` (the concat projection, in the original gene order). B6/B7 run
+    **fusion -> feedback -> second encoding -> fusion again**, so the reweighting
+    sees the cross-view representation. Everything else (encoders, heads, budget)
+    is shared, and the two revisions are separate checkpoint semantics: a state
+    dict of one is never silently reinterpreted as the other.
 """
 
 from __future__ import annotations
@@ -36,16 +50,18 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from ..config import CHANNEL_SETS
+from ..config import (CHANNEL_SETS, MODEL_IMPLEMENTATIONS,
+                      SOURCE_IMPLEMENTATION_MODELS, SOURCE_SPECIFIC_IMPLEMENTATION)
 from .attention import CrossGraphAttention
 from .feedback import (DEFAULT_ALPHA, DEFAULT_MARGIN, EdgeWeightFeedback,
-                       validate_encoder_graph)
-from .fusion import ConcatFusion, GatedFusion
+                       feedback_weights, validate_encoder_graph)
+from .fusion import ConcatFusion, GatedFusion, SourceReadout
 from .gcn import GCNEncoder, normalized_adjacency
 from .heads import build_edge_head, decode_pairs
 
 __all__ = ["UpstreamModel", "build_model", "IMPLEMENTED_MODELS", "PLANNED_MODELS",
-           "FEEDBACK_MODELS", "BASE_MODEL_OF", "CROSS_VIEW_MODELS"]
+           "FEEDBACK_MODELS", "BASE_MODEL_OF", "CROSS_VIEW_MODELS",
+           "MODEL_IMPLEMENTATIONS", "SOURCE_SPECIFIC_IMPLEMENTATION"]
 
 IMPLEMENTED_MODELS = ("b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7")
 #: Nothing is refused any more; kept so callers/tests can still ask the registry.
@@ -97,12 +113,23 @@ class UpstreamModel(nn.Module):
                  attention_heads: int = 4, attention_dropout: float | None = None,
                  attention_residual: bool = False,
                  feedback_alpha: float = DEFAULT_ALPHA,
-                 feedback_margin: float = DEFAULT_MARGIN) -> None:
+                 feedback_margin: float = DEFAULT_MARGIN,
+                 implementation: str = "legacy") -> None:
         super().__init__()
         if name not in IMPLEMENTED_MODELS:
             raise NotImplementedError(
                 f"model {name!r} is not implemented; implemented: {IMPLEMENTED_MODELS}")
+        if implementation not in MODEL_IMPLEMENTATIONS:
+            raise ValueError(f"implementation must be one of {MODEL_IMPLEMENTATIONS}, "
+                             f"got {implementation!r}")
+        # Only the fused models have a per-source representation to read out; the
+        # legacy path of B0-B3 is unaffected either way.
+        self.source_specific = implementation == SOURCE_SPECIFIC_IMPLEMENTATION
+        if self.source_specific and name not in SOURCE_IMPLEMENTATION_MODELS:
+            raise ValueError(f"implementation={implementation!r} applies to "
+                             f"{SOURCE_IMPLEMENTATION_MODELS} only, got {name!r}")
         self.name = name
+        self.implementation = implementation
         # B6/B7 are B5/B4 plus a feedback step; everything else about them is shared.
         self.base_name = BASE_MODEL_OF.get(name, name)
         self.channels = tuple(CHANNEL_SETS[name])
@@ -111,6 +138,8 @@ class UpstreamModel(nn.Module):
         self.fusion_kind = _FUSION_KIND[name]
         self.output_projection = None
         self.input_projection = None
+        #: ``[N, hidden] -> [N, fusion_dim]`` split read-out (v2 B4-B7 only).
+        self.readout = None
 
         if name == "b0":
             self.input_projection = (nn.Identity() if feature_dim == fusion_dim
@@ -126,19 +155,29 @@ class UpstreamModel(nn.Module):
                 self.fusion = ConcatFusion(hidden_dim, len(self.channels), fusion_dim)
                 self.output_dim = fusion_dim
             elif self.base_name == "b4":
-                # Feature-wise gate -> single fused H, already [N, fusion_dim]-wide
-                # because hidden_dim == fusion_dim (both 128). No extra projection:
-                # an untrained projection would confound the downstream comparison.
+                # Feature-wise gate. Legacy: one fused H, already [N, fusion_dim]-wide
+                # because hidden_dim == fusion_dim (both 128) and no extra projection.
+                # v2: Z_A = H_A + M, Z_B = H_B + M, then the split read-out.
                 self.fusion = GatedFusion(hidden_dim, num_sources=len(self.channels))
-                self.output_dim = hidden_dim
+                if self.source_specific:
+                    self.readout = SourceReadout(hidden_dim, self.channels, fusion_dim)
+                    self.output_dim = fusion_dim
+                else:
+                    self.output_dim = hidden_dim
             elif self.base_name == "b5":
+                # v2 explicitly enables the attention residual so Z_A/Z_B each keep
+                # their own-view representation (required by the split read-out).
+                residual = True if self.source_specific else bool(attention_residual)
                 self.fusion = CrossGraphAttention(
                     hidden_dim, self.channels, num_heads=attention_heads,
                     dropout=dropout if attention_dropout is None else attention_dropout,
-                    residual=attention_residual)
-                # Z_A / Z_B -> [Z_A ; Z_B] (256) -> 128 (AGENTS.md 4.2).
-                self.output_projection = ConcatFusion(hidden_dim, len(self.channels),
-                                                      fusion_dim)
+                    residual=residual)
+                # Z_A / Z_B -> [Z_A ; Z_B] (2d) -> 128 (AGENTS.md 4.2).
+                if self.source_specific:
+                    self.readout = SourceReadout(hidden_dim, self.channels, fusion_dim)
+                else:
+                    self.output_projection = ConcatFusion(hidden_dim,
+                                                          len(self.channels), fusion_dim)
                 self.output_dim = fusion_dim
         # The edge head always decodes the *final* [N, output_dim] embedding, so
         # no model carries an untrained projection between embedding and decoder.
@@ -292,23 +331,46 @@ class UpstreamModel(nn.Module):
 
 
     # ------------------------------------------------------------- encoding
-    def forward(self, x: torch.Tensor, adjacencies: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Return ``channel -> final embedding`` used for that channel's edge scoring.
+    def forward(self, x: torch.Tensor,
+                adjacencies: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Return ``channel -> final embedding`` used by *that* channel's edge loss.
 
-        Every model hands the head one trained ``[N, output_dim]`` vector, so the
-        decoder never reads an untrained intermediate. B5/B6 additionally expose
-        their two source-specific representations through
-        :meth:`fusion_representations`; B4/B7 fuse to a single vector.
+        Contract (both revisions):
 
-        B6/B7 run one feedback + re-encoding step first (``_feedback_pass``); every
-        other model uses the Week 2/3 path unchanged, with ``adjacencies`` as given.
+        * each channel key carries the tensor that channel's BCE scores, in the
+          dataset's original gene order;
+        * every tensor is the output of a trained module, so the decoder never reads
+          an untrained intermediate.
+
+        ``legacy``: B4-B7 return one shared vector under both keys (only the edge
+        heads differ). ``source_specific_v2``: B4-B7 return ``E_A`` and ``E_B`` from
+        :class:`~cofi_gene.models.fusion.SourceReadout`, whose two weight blocks are
+        each trained by "their own" channel loss.
+
+        B6/B7 run one feedback step first: ``legacy`` reweights from the first GCN
+        pass, ``source_specific_v2`` fuses first and reweights from ``E_A^1``/``E_B^1``
+        (see :meth:`_feedback_pass_sources`).
+        """
+        outputs, _export = self._run(x, adjacencies)
+        return outputs
+
+    def _run(self, x: torch.Tensor, adjacencies: dict[str, torch.Tensor]):
+        """``(per-channel scoring tensors, downstream export or None)`` in one pass.
+
+        Encoder / fusion / feedback work happens **once** here; ``forward`` and
+        :meth:`encode` both read this result, so asking for the channel outputs and
+        the export vector never re-runs an encoder or re-samples dropout.
         """
         if self.name == "b0":
             embedding = self.input_projection(x)
-            return {channel: embedding for channel in self.channels}
+            return {channel: embedding for channel in self.channels}, None
+        if self.source_specific:
+            per_channel = (self._feedback_pass_sources(x) if self.feedback is not None
+                           else self._encode(x, adjacencies))
+            return self._readout(self._fusion_sources(per_channel))
         if self.feedback is not None:
-            return self._fuse(self._feedback_pass(x))
-        return self._fuse(self._encode(x, adjacencies))
+            return self._fuse(self._feedback_pass(x)), None
+        return self._fuse(self._encode(x, adjacencies)), None
 
     def _encode(self, x: torch.Tensor,
                 adjacencies: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -336,6 +398,74 @@ class UpstreamModel(nn.Module):
             return {channel: fused for channel in self.channels}
         return per_channel
 
+    # --------------------------------------- v2: per-source fusion + read-out
+    def _restore_source_rows(self, sources: dict[str, torch.Tensor]
+                             ) -> dict[str, torch.Tensor]:
+        """Undo the Week 5 misalignment for the permuted view's own rows.
+
+        ``_misalign`` feeds row ``i`` of the permuted view from gene ``perm[i]``, so
+        its fused output at row ``i`` belongs to gene ``perm[i]``. Scoring that
+        channel's *original* edge index -- and building a downstream vector in the
+        original gene order -- needs the inverse permutation, applied exactly once:
+        the encoders were never permuted, and edges, labels and supervision sets are
+        untouched.
+        """
+        perm = self.cross_view_perm
+        if perm is None:
+            return sources
+        channel = self.cross_view_channel
+        tensor = sources[channel]
+        perm = perm.to(tensor.device)
+        if tensor.shape[0] != perm.numel():
+            raise ValueError(f"cross-view permutation has {perm.numel()} entries but "
+                             f"channel {channel!r} has {tensor.shape[0]} nodes")
+        inverse = torch.empty_like(perm)
+        inverse[perm] = torch.arange(perm.numel(), dtype=perm.dtype, device=perm.device)
+        restored = dict(sources)
+        restored[channel] = tensor.index_select(0, inverse)
+        return restored
+
+    def _fusion_sources(self, per_channel: dict[str, torch.Tensor]
+                        ) -> dict[str, torch.Tensor]:
+        """Source-specific ``Z_A``/``Z_B`` of the **last** fusion of this pass."""
+        if not self.source_specific:
+            raise RuntimeError(f"model {self.name!r} keeps no per-source "
+                               "representations (implementation is legacy)")
+        misaligned = self._misalign(per_channel)
+        if self.fusion_kind == "gate":
+            sources = self.fusion.source_representations(misaligned)
+        elif self.fusion_kind == "attention":
+            sources = self.fusion(misaligned)
+        else:                                   # pragma: no cover - constructor guard
+            raise RuntimeError(f"model {self.name!r} has no source-specific fusion")
+        return self._restore_source_rows(sources)
+
+    def _readout(self, sources: dict[str, torch.Tensor]):
+        """``({channel: E_channel}, E_export)`` from the split read-out."""
+        if self.readout is None:                # pragma: no cover - constructor guard
+            raise RuntimeError(f"model {self.name!r} has no source read-out")
+        return self.readout(sources)
+
+    def _first_round(self, x: torch.Tensor):
+        """The vector each channel head scores *before* the weight update.
+
+        Shared by the training forward pass and the Week 7 case export so the two
+        cannot drift: ``legacy`` scores ``H_c^(1)`` (the first GCN pass), ``v2``
+        scores ``E_c^(1)`` (the read-out of the fused first round). Only the graphs
+        registered through :meth:`set_encoding_graphs` are read here.
+        """
+        if self._base_adjacency is None or self._encoder_graphs is None \
+                or self._num_graph_nodes is None:
+            raise RuntimeError(
+                f"model {self.name!r} needs feedback: call set_encoding_graphs("
+                "encode_edges, encode_weights, num_nodes) before forward()")
+        first = self._encode(x, self._base_adjacency)
+        if not self.source_specific:
+            return first, None
+        sources = self._fusion_sources(first)
+        vectors, _export = self._readout(sources)
+        return vectors, sources
+
     def _feedback_pass(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         """B6/B7: encode -> score training edges -> reweight -> encode again.
 
@@ -345,17 +475,50 @@ class UpstreamModel(nn.Module):
         structure edit. Only the graphs registered via
         :meth:`set_encoding_graphs` -- i.e. each channel's masked training graph --
         are ever read here.
+
+        The reweighting scores ``H_c^(1)``, i.e. each view's own first GCN pass.
+        ``source_specific_v2`` uses :meth:`_feedback_pass_sources` instead, where the
+        score comes from the cross-view representation.
         """
+        vectors, _sources = self._first_round(x)
+        second = {}
+        for channel in self.channels:
+            _, adjacency = self.feedback(
+                vectors[channel], self._encoder_graphs[channel],
+                (None if self._encoder_weights is None
+                 else self._encoder_weights.get(channel)),
+                self.head_for(channel), self._num_graph_nodes)
+            second[channel] = self.encoders[channel](x, adjacency)
+        return second
+
+    def _feedback_pass_sources(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        """B6/B7 (v2 order): fuse -> score ``E_c^(1)`` -> reweight -> encode again.
+
+        The study question is "can the information a view received from the other
+        view guide *its own* edge weights?", so the score must be taken **after**
+        fusion: ``A`` still only ever adjusts ``A``'s registered ``encode_edges``
+        (with ``A``'s head), but the representation it is scored on already contains
+        ``B``. The second encoding uses the same GCN module and the same fusion.
+
+        ``alpha == 0`` short-circuits **before** any extra encoding or dropout draw
+        and returns the first-pass encodings, so the caller's single fusion makes
+        B6(v2) bit-identical to B5(v2) (and B7(v2) to B4(v2)) on the same effective
+        base adjacency.
+        """
+        if self.feedback is None:               # pragma: no cover - guarded upstream
+            raise RuntimeError(f"model {self.name!r} has no feedback step")
         if self._base_adjacency is None or self._encoder_graphs is None \
                 or self._num_graph_nodes is None:
             raise RuntimeError(
                 f"model {self.name!r} needs feedback: call set_encoding_graphs("
                 "encode_edges, encode_weights, num_nodes) before forward()")
-        first = self._encode(x, self._base_adjacency)
+        if float(self.feedback.alpha) == 0.0:
+            return self._encode(x, self._base_adjacency)
+        vectors, _sources = self._first_round(x)
         second = {}
         for channel in self.channels:
             _, adjacency = self.feedback(
-                first[channel], self._encoder_graphs[channel],
+                vectors[channel], self._encoder_graphs[channel],
                 (None if self._encoder_weights is None
                  else self._encoder_weights.get(channel)),
                 self.head_for(channel), self._num_graph_nodes)
@@ -364,32 +527,50 @@ class UpstreamModel(nn.Module):
 
     def fusion_representations(self, x: torch.Tensor,
                                adjacencies: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Source-specific ``{channel: [N, hidden_dim]}`` representations (B5 only).
+        """Source-specific ``{channel: [N, hidden_dim]}`` representations.
 
-        These are the pre-projection ``Z_A``/``Z_B``: the quantities B4 collapses
-        into one vector. Kept for inspection, ablations and the Week 5/6 analysis;
-        the trainer scores the projected embedding.
+        Which stage/round is returned is fixed here rather than left implicit:
+
+        * ``source_specific_v2``: the **final** fusion of the pass that produces the
+          scoring tensors -- for B6/B7 that is the *second* round (after the weight
+          update and re-encoding); the first round is never silently returned. Rows
+          are in the original gene order (the misalignment is undone).
+        * ``legacy``: the single fusion of B5/B6's first (and only) encoding pass;
+          B3/B4/B7 keep no per-source representation and raise.
+
+        Inspection only: the trainer scores the projected read-out, and this call is
+        not part of the training graph.
         """
-        if self.name not in SOURCE_SPECIFIC_MODELS:
-            raise NotImplementedError(
-                f"model {self.name!r} keeps no per-source representations "
-                f"(only {SOURCE_SPECIFIC_MODELS} do)")
-        missing = [channel for channel in self.channels if channel not in adjacencies]
-        if missing:
-            raise KeyError(f"model {self.name} needs adjacency for channel(s) {missing}")
-        per_channel = {channel: self.encoders[channel](x, adjacencies[channel])
-                       for channel in self.channels}
-        return self.fusion(self._misalign(per_channel))
+        if not self.source_specific:
+            if self.name not in SOURCE_SPECIFIC_MODELS:
+                raise NotImplementedError(
+                    f"model {self.name!r} keeps no per-source representations "
+                    f"(only {SOURCE_SPECIFIC_MODELS} do; enable "
+                    f"model.implementation={SOURCE_SPECIFIC_IMPLEMENTATION!r} for "
+                    f"B4-B7)")
+            missing = [channel for channel in self.channels if channel not in adjacencies]
+            if missing:
+                raise KeyError(f"model {self.name} needs adjacency for channel(s) {missing}")
+            per_channel = {channel: self.encoders[channel](x, adjacencies[channel])
+                           for channel in self.channels}
+            return self.fusion(self._misalign(per_channel))
+        if self.feedback is not None:
+            return self._fusion_sources(self._feedback_pass_sources(x))
+        return self._fusion_sources(self._encode(x, adjacencies))
 
     def encode(self, x: torch.Tensor, adjacencies: dict[str, torch.Tensor]) -> torch.Tensor:
         """The single ``[N, output_dim]`` embedding handed to the downstream MLP.
 
-        B4/B5 project the concatenation of their two source-specific
-        representations back to ``fusion_dim`` (AGENTS.md 4.2: "concat + linear
-        projection to 128"), exactly like B3, so B0-B5 stay comparable.
+        ``legacy``: the shared fused vector (``outputs[self.channels[0]]``).
+        ``source_specific_v2``: ``E_export = E_A + E_B``, i.e. the concat projection
+        of ``[Z_A ; Z_B]`` with one trained weight block per source, in the original
+        gene order. It is produced by the *same* pass as :meth:`forward` (no second
+        encoder run, no second dropout draw).
         """
-        outputs = self.forward(x, adjacencies)
-        # Every model returns one shared vector (B1/B2 simply have one channel).
+        outputs, export = self._run(x, adjacencies)
+        if export is not None:
+            return export
+        # Legacy models (and the single-view B1/B2) return one shared vector.
         return outputs[self.channels[0]]
 
     # -------------------------------------------------------------- scoring
@@ -406,6 +587,53 @@ class UpstreamModel(nn.Module):
     def score_edges(self, embeddings: torch.Tensor, edge_index: torch.Tensor,
                     channel: str | None = None) -> torch.Tensor:
         return decode_pairs(self.head_for(channel), embeddings, edge_index)
+
+    def feedback_edge_state(self, x: torch.Tensor, channel: str) -> dict:
+        """Exact first-round tensors of one feedback step (B6/B7 case export).
+
+        Returns what the forward pass consumes for ``channel``: the vector the
+        channel head scored (``legacy: H_c^(1)``, ``v2: E_c^(1)``), the raw logits on
+        the *registered* encoder edges, the weight vector before and after
+        :func:`cofi_gene.models.feedback.feedback_weights`, the resulting normalised
+        adjacency, and the source representation the score was taken from.
+
+        Training and the Week 7 case export both go through
+        :meth:`_first_round`, so a report cannot describe a look-alike formula. Runs
+        under ``no_grad`` and reads nothing but the masked training graphs; the
+        caller still owns the ``eval()``/``train()`` mode (dropout draws happen in
+        the encoders).
+        """
+        if self.feedback is None:
+            raise RuntimeError(f"model {self.name!r} has no feedback step")
+        if channel not in self.channels:
+            raise ValueError(f"channel {channel!r} is not used by model {self.name!r}; "
+                             f"available: {self.channels}")
+        edges = self.encoding_graphs()[channel]
+        weight = (self.encoding_weights() or {}).get(channel)
+        with torch.no_grad():
+            vectors, sources = self._first_round(x)
+            scores = self.score_edges(vectors[channel], edges, channel=channel)
+            updated = feedback_weights(weight, scores, self.feedback.alpha,
+                                       self.feedback.margin)
+            if weight is None:
+                before = torch.ones_like(updated)
+            else:
+                before = torch.as_tensor(weight).reshape(-1).to(
+                    device=updated.device, dtype=updated.dtype)
+            adjacency = normalized_adjacency(edges, updated, self._num_graph_nodes)
+        return {
+            "channel": channel,
+            "model": self.name,
+            "implementation": self.implementation,
+            "alpha": float(self.feedback.alpha),
+            "margin": float(self.feedback.margin),
+            "edge_index": edges,
+            "scores": scores,
+            "weights_before": before,
+            "weights_after": updated,
+            "adjacency": adjacency,
+            "source_representation": (None if sources is None else sources[channel]),
+        }
 
     def parameter_count(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())

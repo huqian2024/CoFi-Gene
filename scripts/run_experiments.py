@@ -35,6 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:  # allow running without installation
     sys.path.insert(0, str(ROOT / "src"))
 
+from cofi_gene.config import (MODEL_IMPLEMENTATIONS,  # noqa: E402
+                              SOURCE_IMPLEMENTATION_MODELS)
 from cofi_gene.perturbation import EDGE_REMOVAL_MODES  # noqa: E402
 from cofi_gene.protocols import VISIBILITY_PROTOCOLS  # noqa: E402
 
@@ -67,24 +69,34 @@ STAGES: dict[int, dict] = {
 
 _PROTOCOL_ABBR = {"cross_view_transfer": "xfer", "dual_view_strict_holdout": "strict"}
 _MODE_ABBR = {"adjacency": "adj", "supervision_aware": "sup"}
+#: Run-name marker for a non-legacy model revision. Legacy keeps the old name
+#: (``s1_b6_xfer_drop00_adj_seed42``), so no recorded run is renamed.
+_IMPLEMENTATION_ABBR = {"legacy": "", "source_specific_v2": "v2"}
 
 
 def run_name_for(stage: int, model: str, ratio: float, seed: int, protocol: str,
-                 mode: str) -> str:
-    """Deterministic, self-describing run name (protocol and mode are visible)."""
+                 mode: str, implementation: str = "legacy") -> str:
+    """Deterministic, self-describing run name (protocol, mode, revision visible)."""
     percent = int(round(float(ratio) * 100))
+    if implementation not in _IMPLEMENTATION_ABBR:
+        raise ValueError(f"unknown model implementation {implementation!r}")
+    suffix = _IMPLEMENTATION_ABBR[implementation]
     return (f"s{stage}_{model}_{_PROTOCOL_ABBR[protocol]}_drop{percent:02d}"
-            f"_{_MODE_ABBR[mode]}_seed{int(seed)}")
+            f"_{_MODE_ABBR[mode]}_seed{int(seed)}" + (f"_{suffix}" if suffix else ""))
 
 
-def plan(stage: int, models=None, ratios=None, seeds=None) -> list[dict]:
+def plan(stage: int, models=None, ratios=None, seeds=None,
+         implementation: str = "legacy") -> list[dict]:
     """Expand one stage into cells, applying the optional filters."""
     if stage not in STAGES:
         raise ValueError(f"stage must be one of {sorted(STAGES)}, got {stage!r}")
+    if implementation not in _IMPLEMENTATION_ABBR:
+        raise ValueError(f"unknown model implementation {implementation!r}")
     spec = STAGES[stage]
     if spec["kind"] == "audit":
         return [{"stage": stage, "kind": "audit", "model": None, "ratio": None,
                  "seed": None, "protocol": None, "mode": None,
+                 "implementation": implementation,
                  "run_name": f"s{stage}_audit"}]
     selected_models = tuple(models or spec["models"])
     unknown = [model for model in selected_models if model not in ALL_MODELS]
@@ -101,6 +113,13 @@ def plan(stage: int, models=None, ratios=None, seeds=None) -> list[dict]:
             raise ValueError(f"stage {stage} only runs ratios {spec['ratios']}, "
                              f"got {ratio}")
     selected_seeds = tuple(int(value) for value in (seeds or spec["seeds"]))
+    if implementation != "legacy":
+        unsupported = [model for model in selected_models
+                       if model not in SOURCE_IMPLEMENTATION_MODELS]
+        if unsupported:
+            raise ValueError(f"model.implementation={implementation!r} only applies to "
+                             f"{SOURCE_IMPLEMENTATION_MODELS}; stage {stage} also runs "
+                             f"{unsupported}")
     cells = []
     for model in selected_models:
         for ratio in selected_ratios:
@@ -108,9 +127,10 @@ def plan(stage: int, models=None, ratios=None, seeds=None) -> list[dict]:
                 cells.append({
                     "stage": stage, "kind": spec["kind"], "model": model,
                     "ratio": ratio, "seed": seed, "protocol": spec["protocol"],
-                    "mode": spec["mode"],
+                    "mode": spec["mode"], "implementation": implementation,
                     "run_name": run_name_for(stage, model, ratio, seed,
-                                             spec["protocol"], spec["mode"]),
+                                             spec["protocol"], spec["mode"],
+                                             implementation),
                 })
     return cells
 
@@ -165,6 +185,12 @@ def _check_train_cell(run_dir: Path, cell: dict, expectation: dict) -> dict:
     model = (payload.get("model") or {}).get("name")
     if expected_model and model != expected_model:
         return _verdict(False, f"other model: {model!r} != {expected_model!r}")
+    # Same model *number* under another implementation revision is another run.
+    implementation = (payload.get("model") or {}).get("implementation") or "legacy"
+    expected_implementation = expectation.get("implementation") or "legacy"
+    if implementation != expected_implementation:
+        return _verdict(False, f"other implementation: {implementation!r} != "
+                               f"{expected_implementation!r}")
     config = payload.get("config") or {}
     runtime = config.get("runtime") or {}
     data = config.get("data") or {}
@@ -214,6 +240,13 @@ def _check_frozen_cell(run_dir: Path, cell: dict, expectation: dict) -> dict:
     if expected_model and payload.get("model") != expected_model:
         return _verdict(False, f"other model: {payload.get('model')!r} != "
                                f"{expected_model!r}")
+    # ``eval.json`` records the revision it rebuilt; a legacy stage-3 invocation must
+    # not silently count a source-specific checkpoint as its own cell.
+    implementation = payload.get("implementation") or "legacy"
+    expected_implementation = expectation.get("implementation") or "legacy"
+    if implementation != expected_implementation:
+        return _verdict(False, f"other implementation: {implementation!r} != "
+                               f"{expected_implementation!r}")
     expected_split = expectation.get("split") or "test"
     if payload.get("split") != expected_split:
         return _verdict(False, f"other split: {payload.get('split')!r} != "
@@ -460,6 +493,10 @@ def _train_cell(cell: dict, args, dataset, out_dir: Path, dataset_dir: str) -> N
         "runtime": {"seed": cell["seed"], "out_dir": str(out_dir),
                     "run_name": cell["run_name"], "device": args.device},
     }
+    implementation = cell.get("implementation") or "legacy"
+    if implementation != "legacy":
+        # Only the opt-in revision is written; legacy configs stay byte-identical.
+        overrides["model"] = {"implementation": implementation}
     if args.epochs is not None:
         overrides["optim"] = {"epochs": int(args.epochs)}
     config = load_config(Path(args.config_dir) / f"{cell['model']}.yaml", overrides)
@@ -475,7 +512,8 @@ def _evaluate_cell(cell: dict, args, dataset, out_dir: Path, frozen_root: Path,
 
     frozen_stage = STAGES[cell["stage"]]["frozen_from_stage"]
     frozen_name = run_name_for(frozen_stage, cell["model"], cell["ratio"], cell["seed"],
-                               cell["protocol"], cell["mode"])
+                               cell["protocol"], cell["mode"],
+                               cell.get("implementation") or "legacy")
     checkpoint = frozen_root / frozen_name / "model.pt"
     if not checkpoint.exists():
         raise FileNotFoundError(
@@ -512,6 +550,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", choices=("val", "test"), default="test",
                         help="split scored by stage 3 (default test)")
     parser.add_argument("--audit", choices=("strict", "warn", "off"), default="strict")
+    parser.add_argument("--model-implementation", choices=MODEL_IMPLEMENTATIONS,
+                        default="legacy",
+                        help="model semantics for the cells: 'legacy' (default) or "
+                             "'source_specific_v2' (B4-B7 per-source read-out, B6/B7 "
+                             "fuse before the feedback update; adds a 'v2' run-name "
+                             "suffix)")
     parser.add_argument("--resume", action="store_true",
                         help="skip cells whose metrics.json is complete")
     parser.add_argument("--fail-fast", action="store_true",
@@ -520,7 +564,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="print the expanded plan and exit")
     args = parser.parse_args(argv)
 
-    cells = plan(args.stage, args.only_models, args.only_ratios, args.only_seeds)
+    cells = plan(args.stage, args.only_models, args.only_ratios, args.only_seeds,
+                 implementation=args.model_implementation)
     out_dir = Path(args.out_dir or (ROOT / "runs" / "m5_1" / f"stage{args.stage}"))
     if args.dry_run:
         print(json.dumps({"stage": args.stage, "out_dir": str(out_dir),
@@ -544,10 +589,12 @@ def main(argv: list[str] | None = None) -> int:
                 "protocol": spec["protocol"], "edge_removal_mode": spec["mode"],
                 "ratios": sorted({cell["ratio"] for cell in cells}),
                 "seeds": sorted({cell["seed"] for cell in cells}),
+                "model_implementation": args.model_implementation,
                 "split": args.split}
     failures: list[dict] = []
     expectation = {"dataset_dir": dataset_dir, "split": args.split,
-                   "audit_mode": args.audit}
+                   "audit_mode": args.audit,
+                   "implementation": args.model_implementation}
     for index, cell in enumerate(cells, 1):
         run_dir = out_dir / cell["run_name"]
         if args.resume:

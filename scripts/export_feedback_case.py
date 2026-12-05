@@ -29,7 +29,6 @@ if str(ROOT / "src") not in sys.path:  # allow running without installation
 
 from cofi_gene.dataset import CoFiDataset  # noqa: E402
 from cofi_gene.manifest import git_commit, sha256_file, utc_timestamp  # noqa: E402
-from cofi_gene.perturbation import apply_data_perturbations  # noqa: E402
 
 # ``cofi_gene.evaluate`` / ``feedback_report`` pull in torch only when their
 # functions run, and are imported inside ``main()`` for the same reason: this
@@ -55,65 +54,45 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True, help="output JSON path")
     args = parser.parse_args(argv)
 
-    import torch
-
-    from cofi_gene.evaluate import (build_model_from_checkpoint, load_checkpoint,
-                                    resolve_protocol_config)
+    from cofi_gene.evaluate import prepare_checkpoint_inputs
     from cofi_gene.feedback_report import feedback_edge_table
-    from cofi_gene.perturbation import cross_view_permutation, permutation_fingerprint
 
     dataset = CoFiDataset.load(args.dataset)
-    checkpoint = load_checkpoint(args.checkpoint, map_location=args.device)
-    model, run_config = build_model_from_checkpoint(checkpoint, dataset.num_features,
-                                                    device=args.device)
-
-    # Start from the protocol the checkpoint was trained with, then apply only the
-    # explicitly requested changes (ticket F); an empty data block used to drop the
-    # removal fraction, so the exported case could describe another graph.
-    config, overrides = resolve_protocol_config(
-        run_config, protocol=args.protocol,
+    # One shared preparation path (same one Stage 3 and the M6 export use): the
+    # checkpoint's own protocol, its non-persistent gene shuffle and the channel
+    # encodings it may read. Building them here again would let the case describe a
+    # different graph than the training forward pass.
+    prepared = prepare_checkpoint_inputs(
+        dataset, args.checkpoint, device=args.device, protocol=args.protocol,
         edge_removal_mode=args.edge_removal_mode,
         edge_drop_fraction=args.edge_drop_fraction)
-    prepared, perturbation = apply_data_perturbations(dataset, config)
-    misalignment = {"applied": False}
-    if bool((run_config.get("data") or {}).get("misalign_cross_view", False)):
-        # non-persistent buffer: regenerate it exactly like the trainer does
-        permutation = cross_view_permutation(prepared.num_nodes,
-                                            int(config["runtime"]["seed"]))
-        model.set_cross_view_permutation(permutation)
-        misalignment = {"applied": True, "channel": model.cross_view_channel,
-                        "permutation_sha256": permutation_fingerprint(permutation)}
-
-    device = torch.device(args.device)
-    x = torch.as_tensor(prepared.X, dtype=torch.float32, device=device)
-    edges = {channel: torch.as_tensor(prepared.channel(channel).encode_edges,
-                                      dtype=torch.long, device=device)
-             for channel in model.channels}
-    weights = {channel: torch.as_tensor(prepared.channel(channel).encode_weights,
-                                        dtype=torch.float32, device=device)
-               for channel in model.channels}
-    model.set_encoding_graphs(edges, weights, prepared.num_nodes)
-
-    case = feedback_edge_table(model, x, args.channel, prepared.num_nodes,
-                               gene_ids=prepared.gene_ids, top_k=args.top_k,
-                               focus_genes=args.focus_genes)
+    model = prepared["model"]
+    perturbed = prepared["dataset"]
+    case = feedback_edge_table(model, prepared["x"], args.channel,
+                               perturbed.num_nodes, gene_ids=perturbed.gene_ids,
+                               top_k=args.top_k, focus_genes=args.focus_genes)
     npz = Path(args.dataset) / "dataset.npz"
     payload = {
         "created_at": utc_timestamp(),
         "git_commit": git_commit(),
         "checkpoint": str(args.checkpoint),
         "model": model.name,
+        "model_implementation": prepared["implementation"],
+        "feedback_input": case.get("feedback_input"),
         "alpha": case["alpha"],
         "margin": case["margin"],
         "dataset": {"processed_dir": str(args.dataset),
                     "sha256": sha256_file(npz) if npz.exists() else None},
-        "protocol": {"visibility_protocol": perturbation["visibility_protocol"],
-                     "edge_removal_mode": perturbation["edge_removal_mode"],
-                     "edge_drop_fraction": perturbation["edge_drop_fraction"],
-                     "drop_channels": perturbation["drop_channels"],
-                     "restored_from_checkpoint": True,
-                     "overrides": overrides,
-                     "misalign_cross_view": misalignment},
+        "protocol": {
+            "visibility_protocol": prepared["protocol"],
+            "edge_removal_mode": prepared["edge_removal_mode"],
+            "edge_drop_fraction": prepared["edge_drop_fraction"],
+            "drop_channels": prepared["drop_channels"],
+            "restored_from_checkpoint": True,
+            "overrides": prepared["overrides"],
+            "reproduces_checkpoint": prepared["reproduces_checkpoint"],
+            "misalign_cross_view": prepared["misalign_cross_view"],
+        },
         "case": case,
     }
     out = Path(args.out)

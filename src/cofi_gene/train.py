@@ -29,7 +29,8 @@ import numpy as np
 from .audit import audit_dataset, require_pass
 from .audit import summarise as audit_summarise
 from .audit import write_report as write_audit_report
-from .config import dump_config, load_config, resolved_config_hash
+from .config import (MODEL_IMPLEMENTATIONS, dump_config, load_config,
+                      resolved_config_hash)
 from .dataset import CoFiDataset
 from .manifest import (git_commit, runtime_versions, sha256_file, utc_timestamp,
                         write_json_atomic)
@@ -181,6 +182,9 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
     if perturbation["changed"]:
         dataset.validate()   # the perturbed graph must still pass every leakage guard
     misalign = bool((config.get("data") or {}).get("misalign_cross_view", False))
+    # Model semantics (Task A): absent key = the legacy revision every run before
+    # 2026-12-05 used, so old configs rebuild byte-identically.
+    implementation = model_cfg.get("implementation", "legacy")
     model = build_model(model_cfg["name"], feature_dim=dataset.num_features,
                         hidden_dim=int(model_cfg["hidden_dim"]),
                         num_layers=int(model_cfg["num_layers"]),
@@ -195,6 +199,7 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
                         # B6/B7 only; absent keys keep the module defaults.
                         feedback_alpha=float(model_cfg.get("feedback_alpha", 0.1)),
                         feedback_margin=float(model_cfg.get("feedback_margin", 0.5)),
+                        implementation=implementation,
                         ).to(device_obj)
     if misalign:
         # Week 5 (M5) control: break the A/B gene correspondence in fusion only.
@@ -326,6 +331,14 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
             "fusion_kind": model.fusion_kind,
             "edge_heads": ("per_channel" if model.channel_heads is not None
                            else "shared"),
+            # Which semantics produced this state_dict. ``legacy`` is recorded too:
+            # a checkpoint is only reusable where the revision matches.
+            "implementation": model.implementation,
+            **({"source_specific": True,
+                "source_readout": model.readout is not None,
+                **({"attention_residual": bool(model.fusion.residual)}
+                   if hasattr(model.fusion, "residual") else {})}
+               if model.source_specific else {}),
             # Only B6/B7 record these, so B0-B5 metrics.json stay byte-identical.
             **({"uses_feedback": True,
                 "feedback": {"alpha": model.feedback.alpha,
@@ -438,6 +451,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="M5.1: only damage these channels (default: all channels)")
     parser.add_argument("--audit", choices=("strict", "warn", "off"), default="strict",
                         help="M5.1: pre-flight dataset audit; 'strict' aborts on any FAIL")
+    parser.add_argument("--model-implementation", choices=MODEL_IMPLEMENTATIONS,
+                        default=None,
+                        help="model semantics: 'legacy' (default) or "
+                             "'source_specific_v2' (per-source B4-B7 read-out, "
+                             "B6/B7 fuse before the feedback update)")
     parser.add_argument("--audit-roundtrip", action="store_true",
                         help="M5.1: also verify save/load stability (slower on big data)")
     args = parser.parse_args(argv)
@@ -467,6 +485,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides.setdefault("data", {})["edge_removal_mode"] = args.edge_removal_mode
     if args.drop_channels is not None:
         overrides.setdefault("data", {})["drop_channels"] = list(args.drop_channels)
+    if args.model_implementation is not None:
+        overrides.setdefault("model", {})["implementation"] = args.model_implementation
 
     config = load_config(args.config, overrides)
     dataset = CoFiDataset.load(config["data"]["processed_dir"])

@@ -13,7 +13,8 @@ from pathlib import Path
 
 import yaml
 
-__all__ = ["DEFAULTS", "load_config", "validate_config", "dump_config", "resolved_config_hash"]
+__all__ = ["DEFAULTS", "load_config", "validate_config", "dump_config", "resolved_config_hash",
+           "MODEL_IMPLEMENTATIONS", "SOURCE_SPECIFIC_IMPLEMENTATION"]
 
 DEFAULTS: dict = {
     "model": {
@@ -56,7 +57,11 @@ _ALLOWED = {
               "attention_heads", "attention_dropout", "attention_residual",
               # Optional Week 4 keys (B6/B7 one-step edge-weight feedback). Same
               # rule: absent from DEFAULTS so B0-B5 hashes are untouched.
-              "feedback_alpha", "feedback_margin"},
+              "feedback_alpha", "feedback_margin",
+              # Optional model-semantics key (Task A): ``legacy`` (default when
+              # absent) or ``source_specific_v2``. Absent from DEFAULTS so every
+              # recorded config hash of the legacy runs stays reproducible.
+              "implementation"},
     "optim": {"lr", "weight_decay", "epochs", "negatives_ratio", "eval_every",
               "early_stop_patience", "grad_clip"},
     "data": {"processed_dir", "weight_mode",
@@ -86,6 +91,18 @@ CHANNEL_SETS = {
 #: B0 has no fusion and B1/B2 encode a single view. Defined here (not imported
 #: from ``cofi_gene.models``) to avoid a circular import.
 CROSS_VIEW_MODELS = ("b3", "b4", "b5", "b6", "b7")
+
+#: Model implementation revisions. ``legacy`` is every run recorded before the
+#: source-specific revision (and the default, so B0-B7 keep their semantics);
+#: ``source_specific_v2`` is the version in which B4-B7 hand each channel head its
+#: own representation and B6/B7 fuse *before* the feedback reweighting. The name is
+#: deliberately not the server branch name: this is a re-implementation, not the
+#: server artefact (see ``docs/STATUS.md``).
+MODEL_IMPLEMENTATIONS = ("legacy", "source_specific_v2")
+SOURCE_SPECIFIC_IMPLEMENTATION = "source_specific_v2"
+#: Only the fused models have a per-source representation to read out.
+SOURCE_IMPLEMENTATION_MODELS = ("b4", "b5", "b6", "b7")
+
 
 #: M5.1 protocol names. Kept as literals here (like ``CROSS_VIEW_MODELS``) to keep
 #: ``cofi_gene.config`` free of a data-layer import; ``tests/test_m5_1_protocols.py``
@@ -176,6 +193,23 @@ def validate_config(config: dict) -> None:
         if not 0.0 <= margin <= 1.0:
             raise ValueError("model.feedback_margin must be in [0, 1]")
 
+    # Optional model-semantics key: validated only when present, so every config
+    # without it resolves exactly as before.
+    if "implementation" in model:
+        implementation = model["implementation"]
+        if implementation not in MODEL_IMPLEMENTATIONS:
+            raise ValueError(f"model.implementation must be one of "
+                             f"{MODEL_IMPLEMENTATIONS}, got {implementation!r}")
+        if implementation != "legacy" and model["name"] not in SOURCE_IMPLEMENTATION_MODELS:
+            raise ValueError(f"model.implementation={implementation!r} only applies to "
+                             f"{SOURCE_IMPLEMENTATION_MODELS}, got model "
+                             f"{model['name']!r}")
+        # The v2 attention route needs its own-view residual; switching it off would
+        # silently drop the source-specific term the read-out is built on.
+        if implementation != "legacy" and model.get("attention_residual") is False:
+            raise ValueError("model.implementation=source_specific_v2 requires "
+                             "model.attention_residual to stay on (drop the key or "
+                             "set it to true)")
     optim = config["optim"]
     if float(optim["lr"]) <= 0:
         raise ValueError("optim.lr must be > 0")
