@@ -13,12 +13,21 @@
     python scripts/run_downstream_de.py ... --target-source zero      # 置零对照
     python scripts/run_downstream_de.py ... --controls permuted-target
 
+    # optional "frequency prior + neural residual" mode (default is plain_mlp)
+    python scripts/run_downstream_de.py ... --downstream-mode frequency_residual
+
 Every run reports the **frequency baseline** (training-fold DE frequency by cell
 line x response gene) next to the MLP, plus the target-permutation control, because
 in the M6 reports that baseline beat every frozen embedding. The primary metric is
 the macro average precision over unseen perturbation targets
 (``cofi_gene.downstream.per_target_ap``); target x cell-line AP and the pooled AP
 are reported with it and never substituted for it.
+
+``--downstream-mode frequency_residual`` scores each row as
+``prior_logit + residual_mlp(features)``: the prior is an out-of-fold estimate on
+the training targets (fixed folds, shared by every model and MLP seed) and the
+full-training fit on validation/test, and the residual's last layer starts at zero
+so epoch 0 reproduces the baseline. ``plain_mlp`` (the default) is unchanged.
 
 Leakage guards that run before anything is trained:
 
@@ -40,15 +49,53 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:  # allow running without installation
     sys.path.insert(0, str(ROOT / "src"))
 
-from cofi_gene.downstream import (DEFAULT_MLP, FrequencyBaseline,  # noqa: E402
-                                  assert_target_groups_disjoint, build_rows,
-                                  compare_scores, evaluate_scores, load_de_rows,
-                                  per_target_ap, permute_target_assignment, score_rows,
-                                  split_masks, train_mlp)
+from cofi_gene.downstream import (DEFAULT_FOLDS, DEFAULT_FOLD_SEED,  # noqa: E402
+                                  DEFAULT_MLP, DOWNSTREAM_MODES, PRIOR_PROBABILITY_CLIP,
+                                  FrequencyBaseline, assert_target_groups_disjoint,
+                                  build_rows, compare_scores, evaluate_scores,
+                                  load_de_rows, out_of_fold_logit_prior, per_target_ap,
+                                  permute_target_assignment, score_rows, split_masks,
+                                  train_mlp)
 from cofi_gene.manifest import (git_commit, sha256_file,  # noqa: E402
                                 utc_timestamp, write_json_atomic)
 
 SOURCES = ("checkpoint", "b0", "zero")
+
+#: Short suffix per downstream mode, used in run names when the mode is not default.
+_MODE_ABBR = {"plain_mlp": "plain", "frequency_residual": "freqres"}
+
+#: Content digests, computed at most once per process: a matrix re-uses the same
+#: checkpoint files for every MLP seed, and hashing a multi-hundred-MB file per cell
+#: would dominate the run.
+_CHECKPOINT_DIGESTS: dict[str, str | None] = {}
+_DATASET_DIGESTS: dict[str, str | None] = {}
+
+
+def _checkpoint_digest(path) -> str | None:
+    """sha256 of a checkpoint file (cached per path); ``None`` when it is missing."""
+    if path is None:
+        return None
+    key = str(Path(path))
+    if key not in _CHECKPOINT_DIGESTS:
+        target = Path(key)
+        _CHECKPOINT_DIGESTS[key] = sha256_file(target) if target.exists() else None
+    return _CHECKPOINT_DIGESTS[key]
+
+
+def _dataset_digest(directory) -> str | None:
+    """sha256 of ``dataset.npz`` (cached per directory)."""
+    if directory is None:
+        return None
+    key = str(Path(str(directory)))
+    if key not in _DATASET_DIGESTS:
+        npz = Path(key) / "dataset.npz"
+        _DATASET_DIGESTS[key] = sha256_file(npz) if npz.exists() else None
+    return _DATASET_DIGESTS[key]
+
+
+def _mode_suffix(args) -> str:
+    """Run-name suffix so a residual run never looks like a plain-MLP run."""
+    return "" if args.downstream_mode == "plain_mlp" else f"_{_MODE_ABBR[args.downstream_mode]}"
 
 
 def _parse_de(items) -> dict[str, str]:
@@ -111,28 +158,34 @@ def encode_embeddings(dataset, checkpoint, source: str, device: str,
         raise ValueError("an embedding source of 'checkpoint' needs --checkpoint")
     import torch
 
-    from cofi_gene.evaluate import build_model_from_checkpoint, load_checkpoint
-    from cofi_gene.models import build_adjacencies
+    from cofi_gene.evaluate import prepare_checkpoint_inputs
 
-    payload = load_checkpoint(checkpoint, map_location=device)
-    model, _run_config = build_model_from_checkpoint(payload, dataset.num_features,
-                                                     device=device)
-    model.eval()
-    encode_edges = {channel: torch.as_tensor(dataset.channel(channel).encode_edges,
-                                             dtype=torch.long, device=device)
-                    for channel in model.channels}
-    encode_weights = {channel: torch.as_tensor(dataset.channel(channel).encode_weights,
-                                               dtype=torch.float32, device=device)
-                      for channel in model.channels}
-    adjacencies = build_adjacencies(encode_edges, encode_weights, dataset.num_nodes)
-    if getattr(model, "uses_feedback", False):
-        model.set_encoding_graphs(encode_edges, encode_weights, dataset.num_nodes)
-    x = torch.as_tensor(dataset.X, dtype=torch.float32, device=device)
+    # Restore the *checkpoint's own* protocol before encoding (strict masking,
+    # edge-removal mode/fraction, damaged channels, and the Week 5 gene shuffle that
+    # is a non-persistent buffer). This is the same preparation Stage 3 uses; calling
+    # `evaluate_checkpoint` here instead would also compute test metrics nobody asked
+    # for, and rebuilding the graph by hand would silently drop the protocol.
+    prepared = prepare_checkpoint_inputs(dataset, checkpoint, device=device)
+    model = prepared["model"]
     with torch.no_grad():
-        matrix = model.encode(x, adjacencies).cpu().numpy().astype(np.float32)
-    return matrix, {"source": "checkpoint", "path": str(checkpoint),
-                    "model": model.name, "dim": int(matrix.shape[1]),
-                    "trained_config": payload.get("config", {}).get("model")}
+        matrix = model.encode(prepared["x"],
+                              prepared["adjacencies"]).cpu().numpy().astype(np.float32)
+    return matrix, {
+        "source": "checkpoint", "path": str(checkpoint), "model": model.name,
+        "dim": int(matrix.shape[1]),
+        "implementation": prepared["implementation"],
+        "checkpoint_sha256": _checkpoint_digest(checkpoint),
+        "trained_config": (prepared["run_config"] or {}).get("model"),
+        "protocol": {
+            "visibility_protocol": prepared["protocol"],
+            "edge_removal_mode": prepared["edge_removal_mode"],
+            "edge_drop_fraction": prepared["edge_drop_fraction"],
+            "drop_channels": prepared["drop_channels"],
+            "overrides": prepared["overrides"],
+            "reproduces_checkpoint": prepared["reproduces_checkpoint"],
+            "misalign_cross_view": prepared["misalign_cross_view"],
+        },
+    }
 
 
 def resolve_end_pair(dataset, args, checkpoint=None, response_checkpoint=None) -> tuple:
@@ -171,22 +224,33 @@ def resolve_end_pair(dataset, args, checkpoint=None, response_checkpoint=None) -
                                             "response": response_block}
 
 
-def _ablate_targets(rows, mask, target_matrix, response_matrix, model, args) -> dict:
-    """Diagnostic: the same trained MLP with the target block zeroed at scoring time."""
+def _ablate_targets(rows, mask, target_matrix, response_matrix, model, args,
+                    prior_logit=None) -> dict:
+    """Diagnostic: the same trained MLP with the target block zeroed at scoring time.
+
+    Only the *target representation* changes. In ``frequency_residual`` mode the
+    per-row prior is kept exactly as it is, because it is a function of the real
+    (cell line, response gene) pair, not of the target embedding.
+    """
     import numpy as np
 
     scores = score_rows(model, rows, mask, np.zeros_like(target_matrix), response_matrix,
-                        batch_size=args.batch_size, device=args.device)
+                        batch_size=args.batch_size, device=args.device,
+                        prior_logit=prior_logit)
     return {"kind": "zero-target (scoring only)",
             **evaluate_scores(rows.subset(mask), scores, include_per_target=False)}
 
 
-def _permuted_control(rows, mask, target_matrix, response_matrix, model, args) -> dict:
+def _permuted_control(rows, mask, target_matrix, response_matrix, model, args,
+                      prior_logit=None) -> dict:
     """Diagnostic: score with the *wrong* target embedding (fixed-point-free, k seeds)."""
     import numpy as np
 
     subset = rows.subset(mask)
     everything = np.ones(len(subset), dtype=bool)
+    # The priors are per original row and depend on (cell line, response gene) only,
+    # so the permuted target never gets someone else's frequency.
+    subset_prior = None if prior_logit is None else np.asarray(prior_logit)[mask]
     per_permutation = []
     for offset in range(max(1, int(args.permutations))):
         permuted = permute_target_assignment(subset, everything,
@@ -198,7 +262,8 @@ def _permuted_control(rows, mask, target_matrix, response_matrix, model, args) -
                                contexts=subset.contexts, gene_ids=subset.gene_ids,
                                stats=subset.stats)
         scores = score_rows(model, swapped, everything, target_matrix, response_matrix,
-                            batch_size=args.batch_size, device=args.device)
+                            batch_size=args.batch_size, device=args.device,
+                            prior_logit=subset_prior)
         per_permutation.append(
             evaluate_scores(swapped, scores, include_per_target=False)["macro_target_ap"])
     return {"kind": "permuted-target",
@@ -208,12 +273,16 @@ def _permuted_control(rows, mask, target_matrix, response_matrix, model, args) -
 
 
 def _prepare(plan: dict, args, de_tables: dict, p_adj_threshold: float,
-             min_abs_log2fc) -> tuple:
-    """Load the dataset and the DE rows **once**, so a whole matrix reuses them.
+             min_abs_log2fc) -> dict:
+    """Load the dataset, the DE rows **and** the prior once, for a whole matrix.
 
     On real data the DE tables are 24M+ rows: reloading them for every model would be
     the dominant cost of an 8-model × 3-seed matrix. The target split is checked once
     here, before anything is trained.
+
+    The out-of-fold frequency prior of ``frequency_residual`` is built **once per
+    (data, folds, label rule)**, never per model or per MLP seed: the folds are keyed
+    on a fixed seed, so every cell of a matrix must share them anyway.
     """
     import numpy as np
 
@@ -231,11 +300,22 @@ def _prepare(plan: dict, args, de_tables: dict, p_adj_threshold: float,
     assert_target_groups_disjoint(rows, masks)
     if masks["train"].sum() == 0 or masks["test"].sum() == 0:
         raise ValueError("the recorded target split leaves the train or test group empty")
+    prior = None
+    if args.downstream_mode == "frequency_residual":
+        prior = out_of_fold_logit_prior(rows, masks, n_folds=int(args.prior_folds),
+                                        seed=int(args.prior_fold_seed),
+                                        smoothing=float(args.prior_smoothing))
+        if args.verbose:
+            print(f"[downstream] frequency prior: folds={prior['n_folds']} "
+                  f"train=out-of-fold (" + ", ".join(
+                      f"f{fold}:{size}" for fold, size in prior["fold_sizes"].items())
+                  + ") val/test=all training targets", flush=True)
     if args.verbose:
         print(f"[downstream] rows={len(rows)} train={int(masks['train'].sum())} "
               f"val={int(masks['val'].sum())} test={int(masks['test'].sum())} "
               f"targets={np.unique(rows.target_index).size}", flush=True)
-    return dataset, flat, rows, masks
+    return {"dataset": dataset, "flat": flat, "rows": rows, "masks": masks,
+            "prior": prior}
 
 
 def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoint=None,
@@ -243,28 +323,33 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
     """Encode both ends, train the MLP, evaluate and return the record (no writing)."""
     import numpy as np
 
-    dataset, flat, rows, masks = prepared
+    dataset, rows, masks = prepared["dataset"], prepared["rows"], prepared["masks"]
+    prior = prepared["prior"]
+    prior_logit = None if prior is None else prior["logit"]
     target_matrix, response_matrix, blocks = resolve_end_pair(
         dataset, args, checkpoint=checkpoint, response_checkpoint=response_checkpoint)
     if args.verbose:
         print(f"[downstream] {run_name}: target={blocks['target']['source']} "
-              f"response={blocks['response']['source']} width={target_matrix.shape[1]}",
-              flush=True)
+              f"response={blocks['response']['source']} width={target_matrix.shape[1]} "
+              f"mode={args.downstream_mode}", flush=True)
 
     trained = train_mlp(rows, masks, target_matrix, response_matrix,
                         hidden=tuple(args.hidden), lr=args.lr, epochs=args.epochs,
                         patience=args.patience, batch_size=args.batch_size,
                         dropout=args.dropout, seed=args.seed, device=args.device,
-                        verbose=args.verbose)
+                        verbose=args.verbose, downstream_mode=args.downstream_mode,
+                        prior_logit=prior_logit)
     model = trained["model"]
 
     def mlp_block(mask) -> tuple:
         scores = score_rows(model, rows, mask, target_matrix, response_matrix,
-                            batch_size=args.batch_size, device=args.device)
+                            batch_size=args.batch_size, device=args.device,
+                            prior_logit=prior_logit)
         return rows.subset(mask), scores
 
     val_rows, val_scores = mlp_block(masks["val"])
     test_rows, test_scores = mlp_block(masks["test"])
+    expectation = _expectation(plan, args, checkpoint, response_checkpoint)
     payload: dict = {
         "run_name": run_name,
         "model": (blocks["target"].get("model") or args.target_source),
@@ -272,11 +357,13 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
         "created_at": utc_timestamp(),
         "git_commit": git_commit(),
         "metric": "macro_target_ap",     # the primary metric, named explicitly
+        # Which composition rule produced the logits (plain MLP vs. frequency prior +
+        # residual) and which model revision supplied the target embedding.
+        "downstream_mode": trained["downstream_mode"],
+        "target_implementation": blocks["target"].get("implementation"),
         "dataset": {
             "processed_dir": plan["dataset"],
-            "dataset_sha256": (sha256_file(Path(plan["dataset"]) / "dataset.npz")
-                               if (Path(plan["dataset"]) / "dataset.npz").exists()
-                               else None),
+            "dataset_sha256": _dataset_digest(plan["dataset"]),
             "num_nodes": dataset.num_nodes,
             "num_features": dataset.num_features,
         },
@@ -291,7 +378,11 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
         },
         "mlp": {**trained["budget"], "best_epoch": trained["best_epoch"],
                 "params": trained["params"], "feature_width": trained["feature_width"],
+                "epoch0_val_macro_ap": trained["epoch0_val_macro_ap"],
                 "history": trained["history"]},
+        # Recorded so ``--resume`` never reuses a cell produced by other semantics,
+        # data, checkpoint content, sources, label rule or budget.
+        "resume_identity": expectation,
         "val": evaluate_scores(val_rows, val_scores),
         "test": evaluate_scores(test_rows, test_scores),
         "baselines": {},
@@ -303,6 +394,27 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
             "target groups are disjoint across train/val/test (asserted before training)",
         ],
     }
+    if prior is not None:
+        payload["prior"] = {
+            "kind": "frequency_logit",
+            "train_source": prior["train_source"],
+            "val_source": prior["val_source"],
+            "test_source": prior["test_source"],
+            "smoothing": prior["smoothing"],
+            "n_folds": prior["n_folds"],
+            "fold_seed": prior["fold_seed"],
+            "fold_sizes": prior["fold_sizes"],
+            "probability_clip": prior["probability_clip"],
+            "empty_context_fallback": prior["empty_context_fallback"],
+            "n_train_targets": prior["n_train_targets"],
+            "full_training_baseline": prior["full_training_baseline"],
+        }
+        payload["notes"].append(
+            "final_logit = out-of-fold frequency prior + residual MLP; the prior is a "
+            "fixed offset (no gradient) and epoch 0 reproduces the frequency ordering")
+    else:
+        payload["notes"].append(
+            "downstream_mode=plain_mlp: no frequency prior is added to the logits")
 
     if not args.no_frequency_baseline:
         baseline = FrequencyBaseline.fit(rows, masks["train"])
@@ -313,18 +425,28 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
             "test": evaluate_scores(test_rows, baseline.score(test_rows),
                                     include_per_target=False),
         }
-        payload["comparisons"]["test_vs_frequency"] = compare_scores(
-            test_rows, test_scores, baseline.score(test_rows))
+        comparison = compare_scores(test_rows, test_scores, baseline.score(test_rows))
+        # Same rows, same targets and the same macro denominator on both sides, so the
+        # difference answers "how much does this run add over the frequency prior?".
+        candidate = comparison["macro_ap_candidate"]
+        reference = comparison["macro_ap_baseline"]
+        comparison["macro_ap_delta"] = (None if candidate is None or reference is None
+                                        else float(candidate - reference))
+        payload["comparisons"]["test_vs_frequency"] = comparison
         payload["notes"].append(
             "the frequency baseline is fitted on TRAINING targets only "
             "(cell line x response gene, two pseudo-counts of shrinkage)")
+        payload["notes"].append(
+            "test_vs_frequency.macro_ap_delta is the gain over the frequency prior; a "
+            "gain over an independently trained zero-target run is a *different* "
+            "number and must be read from --target-source zero")
     if "zero-target" in args.controls:
         payload["baselines"]["zero_target_scoring"] = {
             "test": _ablate_targets(rows, masks["test"], target_matrix, response_matrix,
-                                    model, args)}
+                                    model, args, prior_logit=prior_logit)}
     if "permuted-target" in args.controls:
         control = _permuted_control(rows, masks["test"], target_matrix, response_matrix,
-                                    model, args)
+                                    model, args, prior_logit=prior_logit)
         payload["baselines"]["permuted_target"] = {"test": control}
         payload["comparisons"]["test_vs_permuted_target"] = {
             "n_targets": payload["test"]["n_targets_scored"],
@@ -402,14 +524,26 @@ def _matrix_summary(runs: list[dict], plan: dict) -> dict:
         if block:
             permuted = block.get("test")
             break
+    prior = None
+    for entry in runs:
+        block = entry.get("prior")
+        if block:
+            prior = {key: block.get(key) for key in
+                     ("kind", "train_source", "val_source", "test_source",
+                      "smoothing", "n_folds", "fold_seed", "probability_clip",
+                      "empty_context_fallback", "n_train_targets")}
+            break
     return {
         "created_at": utc_timestamp(),
         "git_commit": git_commit(),
         "metric": "macro_target_ap",
+        "downstream_mode": plan.get("downstream_mode", "plain_mlp"),
+        "prior": prior,
         "dataset": runs[0]["dataset"] if runs else None,
         "plan": {key: plan.get(key) for key in
                  ("dataset", "target_source", "response_source", "checkpoint",
-                  "response_checkpoint", "controls", "label_rule", "budget")},
+                  "response_checkpoint", "controls", "label_rule", "budget",
+                  "downstream_mode", "prior")},
         "models": models_block,
         "baselines": {"frequency": frequency, "permuted_target": permuted},
         "runs": [{"run_name": entry["run_name"], "model": entry["model"],
@@ -423,6 +557,7 @@ def render_matrix_markdown(summary: dict) -> str:
              f"- created_at: {summary['created_at']}",
              f"- git_commit: {summary['git_commit']}",
              f"- dataset: {(summary.get('dataset') or {}).get('processed_dir')}",
+             f"- downstream mode: {summary.get('downstream_mode', 'plain_mlp')}",
              f"- target end: {summary['plan']['target_source']} | "
              f"response end: {summary['plan']['response_source']}",
              "", "Means are over MLP seeds; `±` is the sample standard deviation.", "",
@@ -444,6 +579,15 @@ def render_matrix_markdown(summary: dict) -> str:
                      f"{permuted['macro_target_ap']:.4f} | — |")
     lines += ["", "The frequency baseline uses training targets only; the permuted row "
                   "scores the trained MLP with the wrong target embedding."]
+    if summary.get("downstream_mode") == "frequency_residual":
+        prior = summary.get("prior") or {}
+        lines.append(
+            f"`frequency_residual`: rows are scored as prior_logit + residual MLP "
+            f"(train prior = out-of-fold over {prior.get('n_folds')} folds, seed "
+            f"{prior.get('fold_seed')}, smoothing {prior.get('smoothing')}; "
+            f"val/test prior = all training targets). A gain over the frequency "
+            f"baseline and a gain over an independently trained zero-target run are "
+            f"different numbers.")
     return "\n".join(lines) + "\n"
 
 
@@ -455,12 +599,52 @@ def _with_seed(args, seed: int):
     return clone
 
 
-def _reusable(run_dir: Path, checkpoint) -> dict | None:
-    """A finished downstream run that matches this checkpoint, or ``None``.
+def _expectation(plan: dict, args, checkpoint, response_checkpoint) -> dict:
+    """Everything a finished cell must match to be reusable by ``--resume``.
 
-    ``metrics.json`` is written atomically and only after the test split has been
-    scored once, so its presence plus a matching checkpoint path is enough evidence
-    to reuse it -- unlike the upstream cells, no weights are needed downstream.
+    A ``metrics.json`` that merely exists is not evidence: the number it contains was
+    produced by one specific model revision, checkpoint *content*, target/response
+    source, downstream mode, data build, label rule and MLP budget. Any difference
+    makes it a different cell. Checkpoint identity is the file's sha256 (cached per
+    path), not its location, so copying or re-training a checkpoint is detected.
+    """
+    prior = None
+    if args.downstream_mode == "frequency_residual":
+        prior = {"n_folds": int(args.prior_folds),
+                 "fold_seed": int(args.prior_fold_seed),
+                 "smoothing": float(args.prior_smoothing)}
+    return {
+        "dataset": str(plan["dataset"]),
+        "dataset_sha256": _dataset_digest(plan["dataset"]),
+        "label_rule": plan["label_rule"],
+        "target_source": args.target_source,
+        "response_source": args.response_source,
+        "downstream_mode": args.downstream_mode,
+        "checkpoint": None if checkpoint is None else str(checkpoint),
+        "checkpoint_sha256": _checkpoint_digest(checkpoint),
+        "response_checkpoint": (None if response_checkpoint is None
+                                else str(response_checkpoint)),
+        "response_checkpoint_sha256": _checkpoint_digest(response_checkpoint),
+        "seed": int(args.seed),
+        "budget": {"epochs": int(args.epochs), "batch_size": int(args.batch_size),
+                   "hidden": [int(size) for size in args.hidden], "lr": float(args.lr),
+                   "patience": int(args.patience), "dropout": float(args.dropout)},
+        "prior": prior,
+        # Row filtering and the diagnostics belong to the record too: reusing a cell
+        # while these differ would carry another cell's controls into the summary.
+        "max_rows": None if args.max_rows is None else int(args.max_rows),
+        "controls": sorted(args.controls),
+        "permutations": int(args.permutations),
+        "frequency_baseline": not args.no_frequency_baseline,
+    }
+
+
+def _reusable(run_dir: Path, expectation: dict) -> dict | None:
+    """A finished downstream run that matches *this* cell, or ``None``.
+
+    Records without ``resume_identity`` predate this contract and cannot prove which
+    semantics/data/checkpoint produced them, so they are **not** reused (they are
+    kept on disk, never deleted).
     """
     path = Path(run_dir) / "metrics.json"
     if not path.exists():
@@ -473,9 +657,12 @@ def _reusable(run_dir: Path, checkpoint) -> dict | None:
         return None
     if payload.get("metric") != "macro_target_ap":
         return None
-    recorded = ((payload.get("embeddings") or {}).get("target") or {}).get("path")
-    if checkpoint is not None and recorded != str(checkpoint):
+    recorded = payload.get("resume_identity")
+    if not isinstance(recorded, dict):
         return None
+    for key, expected in expectation.items():
+        if recorded.get(key) != expected:
+            return None
     return payload
 
 
@@ -508,17 +695,23 @@ def run_matrix(plan: dict, args, de_tables: dict, p_adj_threshold: float,
                                else None)
         for seed in args.seeds:
             run_name = (f"m6_{model}_{args.target_source}_target_"
-                        f"{args.response_source}_response_seed{seed}")
+                        f"{args.response_source}_response_seed{seed}"
+                        f"{_mode_suffix(args)}")
             run_dir = out_dir / run_name
+            seed_args = _with_seed(args, seed)
             if args.resume:
-                existing = _reusable(run_dir, checkpoint)
+                existing = _reusable(run_dir, _expectation(plan, seed_args, checkpoint,
+                                                           response_checkpoint))
                 if existing is not None:
                     print(f"[downstream] skip complete: {run_name}", flush=True)
                     runs.append(existing)
                     continue
+                if (run_dir / "metrics.json").exists():
+                    print(f"[downstream] not reused (identity differs or legacy "
+                          f"record): {run_name}", flush=True)
             print(f"[downstream] {model} seed {seed}", flush=True)
             try:
-                payload = _run_one(prepared, plan, _with_seed(args, seed), out_dir,
+                payload = _run_one(prepared, plan, seed_args, out_dir,
                                    run_name, checkpoint=checkpoint,
                                    response_checkpoint=response_checkpoint)
             except Exception as exc:   # one bad cell must not lose the matrix
@@ -564,6 +757,20 @@ def main(argv: list[str] | None = None) -> int:
                         help="target permutations averaged by the permutation control")
     parser.add_argument("--no-frequency-baseline", action="store_true",
                         help="skip the training-fold DE frequency baseline")
+    parser.add_argument("--downstream-mode", choices=DOWNSTREAM_MODES,
+                        default="plain_mlp",
+                        help="plain_mlp (default, the historical MLP) or "
+                             "frequency_residual (fixed out-of-fold frequency prior "
+                             "+ residual MLP; epoch 0 == the baseline)")
+    parser.add_argument("--prior-folds", type=int, default=DEFAULT_FOLDS,
+                        help="frequency_residual: folds for the out-of-fold training "
+                             "prior (capped at the number of training targets)")
+    parser.add_argument("--prior-fold-seed", type=int, default=DEFAULT_FOLD_SEED,
+                        help="frequency_residual: fixed fold seed, shared by every "
+                             "model and every MLP seed")
+    parser.add_argument("--prior-smoothing", type=float, default=2.0,
+                        help="frequency_residual: pseudo-counts of the shrinkage "
+                             "(same formula as the reported frequency baseline)")
     parser.add_argument("--epochs", type=int, default=DEFAULT_MLP["epochs"])
     parser.add_argument("--batch-size", type=int, default=DEFAULT_MLP["batch_size"])
     parser.add_argument("--hidden", nargs="+", type=int,
@@ -599,7 +806,18 @@ def main(argv: list[str] | None = None) -> int:
     min_abs_log2fc = label_rule.get("min_abs_log2fc")
     out_dir = Path(args.out_dir)
     run_name = args.run_name or (
-        f"m6_{args.target_source}_target_{args.response_source}_response_seed{args.seed}")
+        f"m6_{args.target_source}_target_{args.response_source}_response_seed{args.seed}"
+        f"{_mode_suffix(args)}")
+    prior_plan = None
+    if args.downstream_mode == "frequency_residual":
+        prior_plan = {"n_folds": int(args.prior_folds),
+                      "fold_seed": int(args.prior_fold_seed),
+                      "smoothing": float(args.prior_smoothing),
+                      "probability_clip": [float(value)
+                                           for value in PRIOR_PROBABILITY_CLIP],
+                      "train_source": "out_of_fold",
+                      "val_source": "all_training_targets",
+                      "test_source": "all_training_targets"}
     plan = {"dataset": str(args.dataset), "de_tables": de_tables,
             "target_source": args.target_source,
             "response_source": args.response_source,
@@ -607,6 +825,8 @@ def main(argv: list[str] | None = None) -> int:
             "response_checkpoint": args.response_checkpoint,
             "controls": list(args.controls),
             "frequency_baseline": not args.no_frequency_baseline,
+            "downstream_mode": args.downstream_mode,
+            "prior": prior_plan,
             "label_rule": {"p_adj_threshold": p_adj_threshold,
                            "min_abs_log2fc": min_abs_log2fc},
             "budget": {"epochs": args.epochs, "batch_size": args.batch_size,
@@ -614,6 +834,13 @@ def main(argv: list[str] | None = None) -> int:
                        "dropout": args.dropout, "seed": args.seed},
             "device": args.device, "max_rows": args.max_rows,
             "out_dir": str(out_dir / run_name)}
+    if args.downstream_mode == "frequency_residual" and args.no_frequency_baseline:
+        parser.error("--no-frequency-baseline conflicts with "
+                     "--downstream-mode frequency_residual: the prior is the baseline")
+    if args.prior_folds < 2:
+        parser.error("--prior-folds must be >= 2")
+    if args.prior_smoothing <= 0:
+        parser.error("--prior-smoothing must be > 0")
     if args.dry_run:
         print(json.dumps(plan, indent=2, sort_keys=True, default=str))
         return 0

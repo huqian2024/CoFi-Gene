@@ -30,6 +30,19 @@ Leakage rules that this module enforces (not merely documents):
 * Features are materialised per batch from the frozen embedding matrices, so a real
   24M-row table does not have to become a 25 GB design matrix.
 
+Two downstream modes share this harness (``train_mlp(downstream_mode=...)``):
+
+``plain_mlp`` (default)
+    the historical MLP: ``logit = mlp(features)``.
+
+``frequency_residual``
+    ``logit = prior_logit + mlp(features)``, where ``prior_logit`` is the fixed
+    frequency-based offset from :func:`out_of_fold_logit_prior` (out-of-fold on the
+    training targets, full-training fit on validation/test) and the MLP's last layer
+    starts at zero, so epoch 0 reproduces the baseline. This is what makes "how much
+    does the frozen target representation add *on top of* the strong frequency
+    baseline" a directly measurable number instead of an inference.
+
 ``torch`` is imported lazily: the row assembly, the baselines and the metrics are
 pure numpy and run on a torch-less CI job.
 """
@@ -46,6 +59,10 @@ from .pie_io import DEFAULT_P_ADJ_THRESHOLD, de_labels, load_de_table, unique_ta
 
 __all__ = [
     "DEFAULT_MLP",
+    "DEFAULT_FOLDS",
+    "DEFAULT_FOLD_SEED",
+    "DOWNSTREAM_MODES",
+    "PRIOR_PROBABILITY_CLIP",
     "DownstreamRows",
     "FrequencyBaseline",
     "assert_target_groups_disjoint",
@@ -53,6 +70,8 @@ __all__ = [
     "compare_scores",
     "evaluate_scores",
     "load_de_rows",
+    "logit_of_probability",
+    "out_of_fold_logit_prior",
     "per_target_ap",
     "permute_target_assignment",
     "score_rows",
@@ -64,6 +83,22 @@ __all__ = [
 #: The MLP the reports used (261 = 128 + 128 + 1 + 4 cell lines on real data).
 DEFAULT_MLP = {"hidden": (128, 64), "lr": 1e-3, "epochs": 12, "patience": 3,
                "batch_size": 65536, "dropout": 0.0}
+
+#: Downstream variants. ``plain_mlp`` is the historical MLP; ``frequency_residual``
+#: adds the (cell line x response gene) frequency logit as a fixed offset and lets
+#: the network learn only the residual on top of it.
+DOWNSTREAM_MODES = ("plain_mlp", "frequency_residual")
+
+#: Probability clip applied before the logit transform. ``logit(0)`` is ``-inf`` and
+#: ``logit(1)`` is ``+inf``, so a boundary probability is *interpreted as the clipped
+#: value*; every ordinary probability round-trips through ``sigmoid(logit(p)) == p``
+#: within float tolerance.
+PRIOR_PROBABILITY_CLIP = (1e-6, 1.0 - 1e-6)
+
+#: Fixed seed of the out-of-fold split. It is deliberately independent of the MLP
+#: seed so every model and every MLP seed of one dataset shares the same folds.
+DEFAULT_FOLD_SEED = 42
+DEFAULT_FOLDS = 5
 
 
 @dataclass(frozen=True)
@@ -285,6 +320,19 @@ def assert_target_groups_disjoint(rows: DownstreamRows, masks: dict) -> None:
 
 
 # --------------------------------------------------------------------- baselines
+def logit_of_probability(probabilities) -> np.ndarray:
+    """Numeric-stable ``log(p / (1 - p))`` with the recorded clip applied first.
+
+    ``sigmoid(logit_of_probability(p)) == p`` for every probability inside the clip
+    (machine precision), so an ordinary frequency score is recoverable. The two
+    boundary values are *interpreted* as ``PRIOR_PROBABILITY_CLIP``; the clip range
+    is written into every residual-mode record so a reader can see it.
+    """
+    low, high = PRIOR_PROBABILITY_CLIP
+    clipped = np.clip(np.asarray(probabilities, dtype=np.float64), low, high)
+    return np.log(clipped / (1.0 - clipped)).astype(np.float32)
+
+
 class FrequencyBaseline:
     """Training-fold DE frequency per ``(cell line, response gene)``.
 
@@ -300,12 +348,18 @@ class FrequencyBaseline:
     """
 
     def __init__(self, positives: np.ndarray, totals: np.ndarray, priors: np.ndarray,
-                 smoothing: float, n_genes: int) -> None:
+                 smoothing: float, n_genes: int,
+                 empty_context_fallback: str | None = None,
+                 overall_positive_rate: float | None = None) -> None:
         self.positives = positives
         self.totals = totals
         self.priors = priors
         self.smoothing = float(smoothing)
         self.n_genes = int(n_genes)
+        # Only the out-of-fold prior sets these; ``fit`` keeps its historical
+        # definition (an unseen cell line keeps prior 0) untouched.
+        self.empty_context_fallback = empty_context_fallback
+        self.overall_positive_rate = overall_positive_rate
 
     @classmethod
     def fit(cls, rows: DownstreamRows, mask, smoothing: float = 2.0) -> "FrequencyBaseline":
@@ -322,6 +376,37 @@ class FrequencyBaseline:
         return cls(positives=positives, totals=totals, priors=per_context,
                    smoothing=smoothing, n_genes=len(rows.gene_ids))
 
+    @classmethod
+    def from_counts(cls, positives, totals, smoothing: float = 2.0,
+                    empty_context_fallback: str = "overall_positive_rate"
+                    ) -> "FrequencyBaseline":
+        """Build from pre-counted cells (used by the out-of-fold prior).
+
+        ``fit`` is the *reported* baseline and keeps its documented definition. The
+        out-of-fold prior needs one extra rule: a cell line with no fitting rows at
+        all has no own positive rate, so this constructor falls back to the **overall
+        positive rate of the fitting rows** -- the only rate that is a function of
+        those rows alone. The convention is recorded in :meth:`as_dict`.
+        """
+        if empty_context_fallback != "overall_positive_rate":
+            raise ValueError("the only supported empty-context fallback is "
+                             f"'overall_positive_rate', got {empty_context_fallback!r}")
+        positives = np.asarray(positives, dtype=np.float64)
+        totals = np.asarray(totals, dtype=np.float64)
+        if positives.shape != totals.shape or positives.ndim != 2:
+            raise ValueError("positives and totals must be two [context, gene] arrays "
+                             f"of the same shape, got {positives.shape} / {totals.shape}")
+        per_context = positives.sum(axis=1)
+        context_total = totals.sum(axis=1)
+        grand_total = float(context_total.sum())
+        overall = float(per_context.sum() / grand_total) if grand_total > 0 else 0.0
+        priors = np.where(context_total > 0,
+                          per_context / np.maximum(context_total, 1.0), overall)
+        return cls(positives=positives, totals=totals, priors=priors,
+                   smoothing=smoothing, n_genes=positives.shape[1],
+                   empty_context_fallback=empty_context_fallback,
+                   overall_positive_rate=overall)
+
     def score(self, rows: DownstreamRows) -> np.ndarray:
         """Frequency score per row (never reads ``rows.label``)."""
         priors = self.priors[rows.context_index]
@@ -330,11 +415,111 @@ class FrequencyBaseline:
         return ((positives + self.smoothing * priors)
                 / (totals + self.smoothing)).astype(np.float32)
 
+    def logit_prior(self, rows: DownstreamRows) -> np.ndarray:
+        """The fixed prior *logit* per row (``logit(score)``, clipped; label-free)."""
+        return logit_of_probability(self.score(rows))
+
     def as_dict(self) -> dict:
-        return {"kind": "frequency", "smoothing": self.smoothing,
-                "prior_by_context": {name: float(value) for name, value
-                                     in enumerate(self.priors)},
-                "n_seen_pairs": int((self.totals > 0).sum())}
+        block = {"kind": "frequency", "smoothing": self.smoothing,
+                 "prior_by_context": {name: float(value) for name, value
+                                      in enumerate(self.priors)},
+                 "n_seen_pairs": int((self.totals > 0).sum())}
+        if self.empty_context_fallback is not None:
+            block["empty_context_fallback"] = self.empty_context_fallback
+            block["overall_positive_rate"] = self.overall_positive_rate
+        return block
+
+
+def _frequency_counts(rows: DownstreamRows, mask) -> tuple[np.ndarray, np.ndarray]:
+    """``[context, gene]`` positive and total counts of the selected rows."""
+    mask = np.asarray(mask, dtype=bool)
+    positives = np.zeros((len(rows.contexts), len(rows.gene_ids)), dtype=np.float64)
+    totals = np.zeros_like(positives)
+    np.add.at(positives, (rows.context_index[mask], rows.response_index[mask]),
+              rows.label[mask].astype(np.float64))
+    np.add.at(totals, (rows.context_index[mask], rows.response_index[mask]), 1.0)
+    return positives, totals
+
+
+def out_of_fold_logit_prior(rows: DownstreamRows, masks: dict, n_folds: int = DEFAULT_FOLDS,
+                            seed: int = DEFAULT_FOLD_SEED, smoothing: float = 2.0) -> dict:
+    """Per-row prior logit: out-of-fold on training targets, full fit elsewhere.
+
+    Why out of fold: a row's own label must not help build its own prior, otherwise
+    the residual model starts from a partially supervised base and every later
+    comparison against the frequency baseline is optimistic. Training targets are
+    split into ``min(n_folds, n_train_targets)`` folds by a **fixed** seed shared by
+    every model and every MLP seed of one dataset, and *all* rows of a target (every
+    cell line, every response gene) fall into the same fold.
+
+    Counts are kept per fold, so "the other folds" is ``all - fold`` on **counts**;
+    the probability is then recomputed with the same two pseudo-counts of shrinkage
+    (subtracting two smoothed probabilities would not be the same thing). Nothing
+    here multiplies the DE table: only a ``float32`` array of length ``len(rows)``
+    and one integer fold index per target are retained.
+
+    Validation/test rows always use the baseline fitted on **all** training targets.
+    No validation/test label ever updates a count, a smoothing term or a fallback.
+    """
+    train_mask = np.asarray(masks["train"], dtype=bool)
+    if train_mask.shape != rows.label.shape:
+        raise ValueError(f"mask 'train' must have shape {rows.label.shape}, "
+                         f"got {train_mask.shape}")
+    if not train_mask.any():
+        raise ValueError("frequency_residual needs at least one training row")
+    train_targets = np.unique(rows.target_index[train_mask])
+    if train_targets.size < 2:
+        raise ValueError("frequency_residual needs at least two training targets for "
+                         f"the out-of-fold prior, got {train_targets.size} "
+                         "(plain_mlp does not need them)")
+    folds = int(min(int(n_folds), int(train_targets.size)))
+    if folds < 2:
+        raise ValueError(f"n_folds must be >= 2, got {n_folds}")
+
+    # Deterministic assignment of *targets* to folds, then mapped onto the rows, so
+    # one target can never straddle two folds.
+    rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0xF01D]))
+    order = rng.permutation(int(train_targets.size))
+    fold_of_target = np.empty(int(train_targets.size), dtype=np.int64)
+    fold_of_target[order] = np.arange(int(train_targets.size)) % folds
+    fold_by_gene = np.full(len(rows.gene_ids), -1, dtype=np.int64)
+    fold_by_gene[train_targets] = fold_of_target
+    fold_per_row = fold_by_gene[rows.target_index]        # -1 outside training targets
+
+    total_positives, total_totals = _frequency_counts(rows, train_mask)
+    logit = np.zeros(len(rows), dtype=np.float32)
+    fold_sizes: dict[str, int] = {}
+    for fold in range(folds):
+        mask = train_mask & (fold_per_row == fold)
+        fold_sizes[str(fold)] = int(mask.sum())
+        if not mask.any():
+            continue
+        positives, totals = _frequency_counts(rows, mask)
+        others = FrequencyBaseline.from_counts(total_positives - positives,
+                                               total_totals - totals, smoothing)
+        logit[mask] = others.logit_prior(rows.subset(mask))
+    full = FrequencyBaseline.from_counts(total_positives, total_totals, smoothing)
+    held_out = ~train_mask
+    if held_out.any():
+        logit[held_out] = full.logit_prior(rows.subset(held_out))
+    if not np.all(np.isfinite(logit)):
+        raise ValueError("the frequency prior produced a non-finite logit")
+    return {
+        "logit": logit,
+        "fold_per_row": fold_per_row,
+        "n_folds": folds,
+        "fold_seed": int(seed),
+        "smoothing": float(smoothing),
+        "probability_clip": [float(value) for value in PRIOR_PROBABILITY_CLIP],
+        "train_source": "out_of_fold",
+        "val_source": "all_training_targets",
+        "test_source": "all_training_targets",
+        "empty_context_fallback": "overall_positive_rate_of_fitting_rows",
+        "n_train_targets": int(train_targets.size),
+        "fold_sizes": fold_sizes,
+        "n_held_out_rows": int(held_out.sum()),
+        "full_training_baseline": full.as_dict(),
+    }
 
 
 def permute_target_assignment(rows: DownstreamRows, mask, seed: int = 42) -> np.ndarray:
@@ -509,6 +694,56 @@ def _build_mlp(width: int, hidden, dropout: float):
     return nn.Sequential(*layers)
 
 
+def _build_residual_mlp(width: int, hidden, dropout: float):
+    """Residual MLP whose last layer starts at **zero**.
+
+    ``final_logit = prior_logit + mlp(features)``; with a zero last layer the residual
+    is exactly 0, so epoch 0 reproduces the frequency baseline's ordering. The prior
+    is added after the network, so it is a fixed offset and receives no gradient.
+    Defined inside the factory so this module still imports without torch.
+    """
+    torch = _require_torch()
+    import torch.nn as nn
+
+    class _PriorResidual(nn.Module):
+        """``prior_logit + residual_mlp(features)`` (training and scoring alike)."""
+
+        def __init__(self, mlp: nn.Module) -> None:
+            super().__init__()
+            self.mlp = mlp
+
+        def forward(self, features, prior_logit=None):
+            if prior_logit is None:
+                raise ValueError("the frequency-residual model needs the per-row "
+                                 "prior logit; use score_rows(..., prior_logit=...)")
+            return prior_logit.reshape(-1) + self.mlp(features).reshape(-1)
+
+    mlp = _build_mlp(width, hidden, dropout)
+    last = [module for module in mlp if isinstance(module, nn.Linear)][-1]
+    nn.init.zeros_(last.weight)
+    nn.init.zeros_(last.bias)
+    return _PriorResidual(mlp)
+
+
+def _forward_logits(model, inputs, prior=None):
+    """One composition rule for training *and* scoring (never prior-only)."""
+    output = model(inputs) if prior is None else model(inputs, prior)
+    return output.reshape(-1)
+
+
+def _checked_prior(prior_logit, rows: DownstreamRows) -> np.ndarray | None:
+    """Validate the per-row prior array (``None`` in ``plain_mlp`` mode)."""
+    if prior_logit is None:
+        return None
+    prior = np.asarray(prior_logit, dtype=np.float32).reshape(-1)
+    if prior.size != len(rows):
+        raise ValueError(f"prior_logit must have one entry per row ({len(rows)}), "
+                         f"got {prior.size}")
+    if not np.all(np.isfinite(prior)):
+        raise ValueError("prior_logit contains non-finite values")
+    return prior
+
+
 def _checked_mask(rows: DownstreamRows, mask, name: str):
     array = np.asarray(mask, dtype=bool)
     if array.shape != rows.label.shape:
@@ -518,9 +753,17 @@ def _checked_mask(rows: DownstreamRows, mask, name: str):
 
 
 def score_rows(model, rows: DownstreamRows, mask, target_matrix, response_matrix,
-               batch_size: int = 65536, device: str = "cpu") -> np.ndarray:
-    """Logits for the selected rows (``no_grad``; upstream weights stay frozen)."""
+               batch_size: int = 65536, device: str = "cpu",
+               prior_logit=None) -> np.ndarray:
+    """Logits for the selected rows (``no_grad``; upstream weights stay frozen).
+
+    ``prior_logit`` is the per-row fixed offset required by the
+    ``frequency_residual`` model; it is indexed by the same ``rows`` positions the
+    design matrix uses, so a permuted-target control keeps each row's *real*
+    (cell line, response gene) prior.
+    """
     torch = _require_torch()
+    prior = _checked_prior(prior_logit, rows)
     indices = np.flatnonzero(_checked_mask(rows, mask, "score"))
     if indices.size == 0:
         return np.zeros(0, dtype=np.float32)
@@ -531,7 +774,10 @@ def score_rows(model, rows: DownstreamRows, mask, target_matrix, response_matrix
             block = indices[start:start + int(batch_size)]
             features = rows.design_matrix(target_matrix, response_matrix, indices=block)
             tensor = torch.as_tensor(features, dtype=torch.float32, device=device)
-            logits = model(tensor).reshape(-1)
+            prior_block = (None if prior is None else
+                           torch.as_tensor(prior[block], dtype=torch.float32,
+                                           device=device))
+            logits = _forward_logits(model, tensor, prior_block)
             out[start:start + block.size] = logits.cpu().numpy()
     return out
 
@@ -539,7 +785,8 @@ def score_rows(model, rows: DownstreamRows, mask, target_matrix, response_matrix
 def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix, *,
               hidden=(128, 64), lr: float = 1e-3, epochs: int = 12, patience: int = 3,
               batch_size: int = 65536, dropout: float = 0.0, seed: int = 42,
-              device: str = "cpu", verbose: bool = False) -> dict:
+              device: str = "cpu", verbose: bool = False,
+              downstream_mode: str = "plain_mlp", prior_logit=None) -> dict:
     """Train the shared downstream MLP on frozen embeddings.
 
     Model selection uses the **validation macro per-target AP**, never the test
@@ -547,9 +794,29 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
     optimizer/regularisation budget is small on purpose: it must be identical for
     every B0-B7 embedding, otherwise the comparison measures tuning, not
     representations.
+
+    ``downstream_mode="frequency_residual"`` turns the same MLP into a residual on
+    top of the fixed frequency prior (``final_logit = prior_logit + mlp(...)``, at
+    training *and* scoring time). Its last layer starts at zero, so **epoch 0** is a
+    real candidate: the freshly initialised model is scored on the validation split
+    and kept unless a later epoch is strictly better (ties keep the earlier state).
+    Without that, a first epoch that happens to be worse would force the model to
+    abandon the baseline it started from.
     """
     torch = _require_torch()
     import torch.nn.functional as F
+
+    if downstream_mode not in DOWNSTREAM_MODES:
+        raise ValueError(f"downstream_mode must be one of {DOWNSTREAM_MODES}, "
+                         f"got {downstream_mode!r}")
+    residual = downstream_mode == "frequency_residual"
+    prior = _checked_prior(prior_logit, rows)
+    if residual and prior is None:
+        raise ValueError("frequency_residual needs prior_logit (out-of-fold on the "
+                         "training targets, full training fit elsewhere)")
+    if not residual and prior is not None:
+        raise ValueError("prior_logit is only used by frequency_residual; plain_mlp "
+                         "would silently ignore it")
 
     train_mask = _checked_mask(rows, masks["train"], "train")
     val_mask = _checked_mask(rows, masks["val"], "val")
@@ -557,15 +824,36 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
         raise ValueError("no training rows: check the target split")
     width = rows.design_matrix(target_matrix, response_matrix, indices=[0]).shape[1]
     torch.manual_seed(int(seed))
-    model = _build_mlp(width, hidden, dropout).to(torch.device(device))
+    build = _build_residual_mlp if residual else _build_mlp
+    model = build(width, hidden, dropout).to(torch.device(device))
     optimizer = torch.optim.Adam(model.parameters(), lr=float(lr))
 
     train_indices = np.flatnonzero(train_mask)
     generator = torch.Generator().manual_seed(int(seed))
     history: list[dict] = []
     best = {"epoch": 0, "val_macro_ap": float("-inf"), "state": None}
+    epoch0_val_ap = None
     stale = 0
     batch = max(1, int(batch_size))
+
+    def validation_scores():
+        if not val_mask.any():
+            return None
+        return score_rows(model, rows, val_mask, target_matrix, response_matrix,
+                          batch_size=batch, device=device,
+                          prior_logit=(prior if residual else None))
+
+    if residual and val_mask.any():
+        # Epoch 0 is the frequency baseline itself (zero residual). It is scored
+        # *before* any update and participates in the selection.
+        scores = validation_scores()
+        epoch0_val_ap = per_target_ap(rows.subset(val_mask), scores)["macro_target_ap"]
+        best = {"epoch": 0, "val_macro_ap": epoch0_val_ap,
+                "state": {key: value.detach().clone()
+                          for key, value in model.state_dict().items()}}
+        history.append({"epoch": 0, "val_macro_ap": epoch0_val_ap,
+                        "note": "initial state: residual is exactly the prior"})
+
     for epoch in range(1, int(epochs) + 1):
         model.train()
         order = train_indices[torch.randperm(train_indices.size, generator=generator).numpy()]
@@ -575,8 +863,12 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
             features = rows.design_matrix(target_matrix, response_matrix, indices=block)
             inputs = torch.as_tensor(features, dtype=torch.float32, device=device)
             labels = torch.as_tensor(rows.label[block].astype(np.float32), device=device)
+            prior_block = (None if prior is None else
+                           torch.as_tensor(prior[block], dtype=torch.float32,
+                                           device=device))
             optimizer.zero_grad()
-            loss = F.binary_cross_entropy_with_logits(model(inputs).reshape(-1), labels)
+            loss = F.binary_cross_entropy_with_logits(
+                _forward_logits(model, inputs, prior_block), labels)
             loss.backward()
             optimizer.step()
             total_loss += float(loss.detach()) * block.size
@@ -584,8 +876,7 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
         record = {"epoch": epoch, "train_loss": total_loss / max(seen, 1)}
         val_ap = None
         if val_mask.any():
-            scores = score_rows(model, rows, val_mask, target_matrix, response_matrix,
-                                batch_size=batch, device=device)
+            scores = validation_scores()
             subset = rows.subset(val_mask)
             val_ap = per_target_ap(subset, scores)["macro_target_ap"]
             record["val_macro_ap"] = val_ap
@@ -607,6 +898,8 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
     return {"model": model, "history": history, "best_epoch": best["epoch"],
             "val_macro_ap": best["val_macro_ap"], "feature_width": int(width),
             "params": int(sum(parameter.numel() for parameter in model.parameters())),
+            "downstream_mode": downstream_mode,
+            "epoch0_val_macro_ap": epoch0_val_ap,
             "budget": {"epochs": int(epochs), "patience": int(patience),
                        "batch_size": batch, "lr": float(lr),
                        "hidden": [int(size) for size in hidden],

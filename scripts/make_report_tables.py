@@ -148,34 +148,62 @@ def downstream_table(runs_dir) -> tuple:
                 "note": f"no downstream metrics.json under {runs_dir}",
                 "skipped": skipped}, {}
     per_model: dict = {}
+    modes: set = set()
+    implementations: set = set()
     for payload in payloads:
         model = str(payload.get("model") or "unknown")
-        entry = per_model.setdefault(model, {"macro_target_ap": [],
-                                             "target_context_ap": [],
-                                             "overall_ap": [], "seeds": []})
+        # plain_mlp and frequency_residual are *different estimators*, and a legacy
+        # vs. source-specific checkpoint is a different representation: pooling
+        # either pair under one model name would present two rules as replicates.
+        mode = str(payload.get("downstream_mode") or "plain_mlp")
+        implementation = str(payload.get("target_implementation") or "legacy")
+        modes.add(mode)
+        implementations.add(implementation)
+        entry = per_model.setdefault((model, mode, implementation),
+                                     {"macro_target_ap": [], "target_context_ap": [],
+                                      "overall_ap": [], "seeds": []})
         test = payload["test"]
         entry["macro_target_ap"].append(test.get("macro_target_ap"))
         entry["target_context_ap"].append(test.get("target_context_ap"))
         entry["overall_ap"].append(test.get("overall_ap"))
         entry["seeds"].append(str(payload.get("seed")))
-    models_block = {model: {"macro_target_ap": _mean_std(entry["macro_target_ap"]),
-                            "target_context_ap": _mean_std(entry["target_context_ap"]),
-                            "overall_ap": _mean_std(entry["overall_ap"]),
-                            "seeds": sorted(entry["seeds"])}
-                    for model, entry in per_model.items()}
+    mixed_modes = len(modes) > 1
+    mixed_implementations = len(implementations) > 1
+    models_block = {}
+    for (model, mode, implementation), entry in per_model.items():
+        label = model
+        if mixed_modes or mode != "plain_mlp":
+            label += f"@{mode}"
+        if mixed_implementations:
+            label += f"[{implementation}]"
+        models_block[label] = {"macro_target_ap": _mean_std(entry["macro_target_ap"]),
+                               "target_context_ap": _mean_std(entry["target_context_ap"]),
+                               "overall_ap": _mean_std(entry["overall_ap"]),
+                               "seeds": sorted(entry["seeds"]),
+                               "downstream_mode": mode,
+                               "implementation": implementation}
     frequency = None
     permuted = None
+    prior = None
     for payload in payloads:
         baselines = payload.get("baselines") or {}
         if frequency is None and baselines.get("frequency"):
             frequency = baselines["frequency"].get("test")
         if permuted is None and baselines.get("permuted_target"):
             permuted = baselines["permuted_target"].get("test")
+        if prior is None and payload.get("prior"):
+            prior = payload["prior"]
     first = payloads[0]
     report = {"status": "ok", "source": str(runs_dir), "n_runs": len(payloads),
               "metric": "macro_target_ap", "dataset": first.get("dataset"),
-              "target_split": first.get("target_split"), "models": models_block,
+              "target_split": first.get("target_split"),
+              # Mixed estimators are kept apart *and* flagged, never averaged.
+              "downstream_modes": sorted(modes),
+              "target_implementations": sorted(implementations),
+              "blocking": bool(mixed_modes or mixed_implementations),
+              "models": models_block,
               "baselines": {"frequency": frequency, "permuted_target": permuted},
+              "prior": prior,
               "skipped": skipped}
     figure = {"metric": "macro_target_ap",
               "models": {model: {"mean": entry["macro_target_ap"]["mean"],
