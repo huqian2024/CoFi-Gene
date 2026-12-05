@@ -45,7 +45,31 @@
   模型编号相同不足以证明实现或 checkpoint 可互换，涉及 B4–B7 的移植需单独评审。
 - **本机验证边界**：CPU + 合成数据，无 CUDA、无 `real_v1_1`、无 PIE parquet；CUDA 相关用例记为 skip。
 
-## M5.2 本地工程修复（2026-12-04，工单 A–H；无训练、无新模型）
+## 2026-12-05 上游来源特异语义 + M6 频率残差模式（**仅代码；本轮未运行 pytest / 训练 / 评估**）
+
+工单来源：本轮长任务（任务 A/B）。**没有新增模型**，B0–B7 编号与研究范围不变；新增了**模型实现版本**与**下游模式**两个显式开关。
+
+| 项 | 内容 |
+| --- | --- |
+| 上游语义开关 | `model.implementation: legacy`（缺省=历史语义）/ `source_specific_v2`；CLI `python -m cofi_gene.train --model-implementation ...`、`scripts/run_experiments.py --model-implementation ...`（`v2` 的 run 名带 `_v2` 后缀） |
+| `v2` 的 B4/B7 | 门控 `M = g⊙H_A+(1-g)⊙H_B` 之上保留来源残差：`Z_A=H_A+M`、`Z_B=H_B+M` |
+| `v2` 的 B5/B6 | 复用 `CrossGraphAttention` 并**显式开启** `attention_residual`，得到 `Z_A`、`Z_B` |
+| 来源读出 | 新 `SourceReadout`：`E_A=W_A Z_A+b/2`、`E_B=W_B Z_B+b/2`、导出 `E_export=E_A+E_B`（等价于 concat 线性投影，但两个权重块都有训练梯度；A/B 通道 BCE 各自监督本通道） |
+| B6/B7 顺序 | `v2` 是「编码→融合→来源读出打分→调权→重编码→再融合→最终监督/导出」；`alpha==0` 在额外编码/dropout 之前短路回基础模型路径 |
+| 错位对照 | 融合后对**被置换通道的来源输出**做一次逆置换，再按原始边索引打分与构造导出向量；边/标签/监督集合不动 |
+| checkpoint | 缺 `model.implementation` 的旧 checkpoint 走 `legacy`；`state_dict` 只做**严格**装载，结构不符直接报错（不使用 `strict=False`） |
+| 下游导出 | `scripts/run_downstream_de.py` 的 checkpoint 导出改用 `cofi_gene.evaluate.prepare_checkpoint_inputs`（与 Stage 3 共用协议恢复：遮蔽协议、删边模式/比例、删边通道、按训练种子复原的错位），不再自己用未处理的 `encode_edges` |
+| 反馈案例 | `feedback_edge_table` 改为复用 `UpstreamModel.feedback_edge_state`（第一轮来源表示 + 原始分数 + 更新权重），不再保留独立近似公式 |
+| 续跑/聚合/表格 | 上游 `--resume` 核对 `model.implementation`；M6 `--resume` 用 `resume_identity`（数据/哈希、checkpoint sha256、target/response 来源、下游模式、标签规则、预算）；`aggregate()` 把实现版本纳入条件键；交付表按 `(模型, 下游模式, 实现版本)` 分组并标记 `blocking` |
+| M6 新模式 | `--downstream-mode frequency_residual`（默认 `plain_mlp`）：`final_logit = prior_logit + residual_mlp(features)`，训练行折外先验、验证/测试用全训练目标先验，残差最后一层零初始化、epoch 0 参与选模；记录先验来源/平滑/折数/折种子/裁剪区间/最佳 epoch/相对频率基线差 |
+| 本轮验证边界 | **未运行 pytest、未训练、未跑 M6、未重建数据**；仅做静态阅读、`python -m compileall`、`git diff` 审阅。旧结果与旧 checkpoint 的语义保持不变，新版本必须重新训练才能产生可比较的数字 |
+
+12-04 的两份服务器报告（`M52_MAIN_FULL_RESULTS_2026-12-04.md`、`M6_DE_SUPERVISED_GRAPH_GATE_2026-12-04.md`）
+在本次 rebase 时由远端引入。它们测量的 B4–B7 仍是 **`legacy`** 语义（报告自己已核实：同一批基因对上 A/B 输出是同一张量、
+B6/B7 在首次融合之前调权），因此与本轮新增的 `source_specific_v2` **不可互换**；两版数字不能相减后解释成单一机制的贡献，
+报告里也必须分别标注实现版本。
+
+
 
 工单来源 [`docs/CoFi-Gene-local-agent-guide.md`](CoFi-Gene-local-agent-guide.md)。每项都先写一个在修复前失败的回归测试，
 再改实现；决策记录见 `docs/DECISIONS.md` D-036～D-042。

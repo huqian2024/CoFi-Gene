@@ -112,6 +112,9 @@ python scripts/run_downstream_de.py --dataset data/processed/real_v1_1 \
     --device cuda --resume --out-dir runs/m6/role/matrix
 python scripts/run_downstream_de.py ... --target-source zero   # 置零对照
 python scripts/run_downstream_de.py ... --dry-run              # 只看计划
+python scripts/run_downstream_de.py ... --downstream-mode frequency_residual
+#   可选：固定折外频率先验 + 神经残差（默认 plain_mlp 不变）；残差最后一层零初始化，
+#   epoch 0 即频率基线，便于量化“冻结表示在强频率基线上额外提供了多少排序信息”
 
 # 8) Week 8 交付表格（脚本生成，禁止手抄）+ 图 1b
 python scripts/make_report_tables.py \
