@@ -256,33 +256,37 @@ Franceschi 等 [8] 在双随机约束下联合学习边采样与 GNN；GNNExplai
 | 图结构更新 | 可微边采样 / 多轮 rewiring / 补边 | **单轮、仅重加权、幅度截断、不补边**（可完全隔离泄漏） |
 | 下游 | 表达量回归、DE 分类 | 按**未见扰动目标**分组的 DE 每目标 macro AP，附**频率基线 + 置零 + 置换**三对照 |
 | 负样本 | 随机负样本 | 随机负样本 + **度数匹配困难负样本** + 5 个非神经网络基线 |
-### 2.7 参考文献（提交前请两人各核对一遍出处与年份）
+### 2.7 参考文献（**2026-12-08 已联网逐条核对**，含 DOI / arXiv 编号）
 
-1. Kipf, Welling. *Semi-Supervised Classification with Graph Convolutional Networks.* ICLR 2017.
-2. Veličković et al. *Graph Attention Networks.* ICLR 2018.
-3. Szklarczyk et al. *The STRING database in 2023.* Nucleic Acids Research, 2023（v12.0）.
-4. Du et al. *Gene2vec: distributed representation of genes based on co-expression.* Bioinformatics, 2019.
-5. Grover, Leskovec. *node2vec: Scalable Feature Learning for Networks.* KDD 2016.
-6. Arevalo et al. *Gated Multimodal Units for Information Fusion.* Information Fusion, 2017.
-7. Tsai et al. *Multimodal Transformer for Unaligned Multimodal Language Sequences.* ACL 2019.
-8. Franceschi et al. *Learning Discrete Structures for Graph Neural Networks.* ICML 2019.
-9. Rong et al. *DropEdge: Towards Deep Graph Convolutional Networks on Node Classification.* ICLR 2020.
-10. Huang et al. *Combining Label Propagation and Simple Models Out-performs Graph Neural Networks.* KDD 2021.
-11. Yang, Lichtenwalter, Chawla. *Evaluating link prediction methods.* Data Mining and Knowledge Discovery, 2015.
-12. Hu et al. *Open Graph Benchmark: Datasets for Machine Learning on Graphs.* NeurIPS 2020.
-13. Ying et al. *GNNExplainer: Generating Explanations for Graph Neural Networks.* NeurIPS 2019.
-14. Müller-Dott et al. *Expanding the coverage of regulons from high-confidence prior knowledge (CollecTRI).* NAR 2023.
-15. Replogle et al. *Mapping information-rich genotype–phenotype landscapes with genome-scale Perturb-seq.* Cell, 2022.
-16. Nadig et al. *Transcriptome-wide characterization of genetic perturbations*（PIE Replogle–Nadig essential 数据集来源）.
-17. Lotfollahi et al. *Predicting cellular responses to complex perturbations in high-throughput screens (CPA).* Mol Syst Biol, 2023.
-18. Roohani et al. *Predicting transcriptional outcomes of novel multigene perturbations with GEARS.* Nature Biotechnology, 2024.
-19. Adduri et al. *Predicting cellular responses to perturbation across diverse contexts with State.* bioRxiv, 2024–2025.
-20. Bunne et al. *How to build the virtual cell with artificial intelligence: Priorities and opportunities.* Cell, 2024.
-21. Ahlmann-Eltze, Huber, Anders. *Deep-learning-based gene perturbation effect prediction does not yet outperform simple linear baselines.* Nature Methods, 2025.
-22. Kedzierska et al. *Assessing the limits of zero-shot foundation models in single-cell biology.* 2023.
+1. Kipf, Welling. *Semi-Supervised Classification with Graph Convolutional Networks.* ICLR 2017. arXiv:1609.02907.
+2. Veličković, Cucurull, Casanova, Romero, Liò, Bengio. *Graph Attention Networks.* ICLR 2018. arXiv:1710.10903.
+3. Szklarczyk, Kirsch, Koutrouli, et al. *The STRING database in 2023.* Nucleic Acids Research 51(D1):D638–D646, 2023. doi:10.1093/nar/gkac1000.
+4. Du, Jia, Dai, Tao, Zhao, Zhi. *Gene2vec: distributed representation of genes based on co-expression.* **BMC Genomics** 20(Suppl 1):82, 2019. doi:10.1186/s12864-018-5370-x.
+5. Grover, Leskovec. *node2vec: Scalable Feature Learning for Networks.* KDD 2016. arXiv:1607.00653.
+6. Arevalo, Solorio, Montes-y-Gómez, González. *Gated Multimodal Units for Information Fusion.* **ICLR 2017 Workshop**. arXiv:1702.01992.
+7. Tsai, Bai, Liang, Kolter, Morency, Salakhutdinov. *Multimodal Transformer for Unaligned Multimodal Language Sequences.* ACL 2019, pp. 6558–6569. doi:10.18653/v1/P19-1656.
+8. Franceschi, Niepert, Pontil, He. *Learning Discrete Structures for Graph Neural Networks.* ICML 2019. arXiv:1903.11960.
+9. Rong, Huang, Xu, Huang. *DropEdge: Towards Deep Graph Convolutional Networks on Node Classification.* ICLR 2020. arXiv:1907.10903.
+10. Huang, He, Singh, Lim, Benson. *Combining Label Propagation and Simple Models Out-performs Graph Neural Networks.* KDD 2021. arXiv:2010.13993.
+11. Yang, Lichtenwalter, Chawla. *Evaluating link prediction methods.* **Knowledge and Information Systems** 45(3):751–782, 2015. doi:10.1007/s10115-014-0789-0.
+12. Hu, Fey, Zitnik, Dong, Ren, Liu, Catasta, Leskovec. *Open Graph Benchmark.* NeurIPS 2020. arXiv:2005.00687.
+13. Ying, Bourgeois, You, Zitnik, Leskovec. *GNNExplainer: Generating Explanations for Graph Neural Networks.* NeurIPS 2019. arXiv:1903.03894.
+14. Müller-Dott, Tsirvouli, Vazquez, et al. *Expanding the coverage of regulons from high-confidence prior knowledge (CollecTRI).* Nucleic Acids Research 51(20):10934–10949, 2023. doi:10.1093/nar/gkad841.
+15. Replogle, Saunders, Pogson, et al. *Mapping information-rich genotype–phenotype landscapes with genome-scale Perturb-seq.* Cell 185(14):2559–2575.e28, 2022. doi:10.1016/j.cell.2022.05.013.
+16. Arc Institute. *PIE: generalizing perturbation effects across unseen perturbations, contexts and datasets*（含 Replogle–Nadig essential 数据集）：github.com/ArcInstitute/pie；huggingface.co/datasets/arcinstitute/PIE_replogle_nadig_essential。
+17. Lotfollahi, Klimovskaia Susmelj, De Donno, et al. *Predicting cellular responses to complex perturbations in high-throughput screens (CPA).* Mol Syst Biol 19(6):e11517, 2023. doi:10.15252/msb.202211517.
+18. Roohani, Huang, Leskovec. *Predicting transcriptional outcomes of novel multigene perturbations with GEARS.* Nature Biotechnology 42(6):927–935, 2024. doi:10.1038/s41587-023-01905-6.
+19. Adduri, Gautam, Bevilacqua, et al. *Predicting cellular responses to perturbation across diverse contexts with State.* **bioRxiv preprint**, 2025. doi:10.1101/2025.06.26.661135.
+20. Bunne, Roohani, Rosen, et al. *How to build the virtual cell with artificial intelligence: Priorities and opportunities.* Cell 187(25):7045–7063, 2024. doi:10.1016/j.cell.2024.11.015.
+21. Ahlmann-Eltze, Huber, Anders. *Deep-learning-based gene perturbation effect prediction does not yet outperform simple linear baselines.* Nature Methods 22(8):1657–1661, 2025. doi:10.1038/s41592-025-02772-6.
+22. Kedzierska, Crawford, Amini, Lu. *Assessing the limits of zero-shot foundation models in single-cell biology.* **bioRxiv preprint**, 2023. doi:10.1101/2023.10.16.561085.
 
-> ⚠️ 上表是**内容已知、出版信息待核对**的清单：Nadig 等的正式出处、State 的预印本版本号、
-> CollecTRI 的卷期页码需在提交前补齐 DOI；三条批判性评测的表述必须与原文措辞一致（我们不做加强）。
+> ✅ 核对记录（2026-12-08，Europe PMC / Crossref / arXiv / ACL Anthology）：
+> 修正三处原稿错误——Gene2vec 的期刊是 **BMC Genomics** 而非 Bioinformatics；GMU 是 **arXiv:1702.01992（ICLR 2017 Workshop）** 而非 Information Fusion 期刊；
+> "Evaluating link prediction methods" 发表在 **Knowledge and Information Systems** 而非 DMKD。
+> 另把 State 与 Kedzierska 明确标为 **bioRxiv 预印本**，并补全 DOI。
+> 原第 16 条"Transcriptome-wide characterization…（Nadig）"未取得可核对出处，已替换为 **PIE 数据集/代码本体**的引用。
+> 其余 18 条题名、作者、刊源、年份均与数据源一致。
 
 ---
 
