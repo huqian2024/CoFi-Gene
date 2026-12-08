@@ -1,7 +1,9 @@
 # 项目状态（每次合并 PR 后更新）
 
-最后更新：2026-12-04（**M5.2 本地工程修复 A–H 完成**：`pytest -q` → `426 passed, 1 skipped`，CPU 无 CUDA；
-服务器 11-30 / 12-02 / 12-03 的报告已登记到下方索引，但其**源码与产物仍未入库**）。
+最后更新：2026-12-08（新增**中期报告草稿** [`docs/MIDTERM_REPORT_2026-12-08.md`](MIDTERM_REPORT_2026-12-08.md)，
+Proposal / Related Work / Preliminary Results，**只汇总结论、无新增代码与数字**；本机 `pytest -q` → `430 passed, 1 skipped`）。
+上一次工程状态：2026-12-04（**M5.2 本地工程修复 A–H 完成**，CPU 无 CUDA；
+服务器 11-30 / 12-02 / 12-03 / 12-04 / 12-06 的报告已登记到下方索引，但其**源码与产物仍未入库**）。
 
 阶段：M5.1 代码与协议在 main；Week 7 工具链在 main；服务器已用修复后权重跑完 48 次上游训练、8 次冻结评估、
 一轮下游复测与三组附加实验（CollecTRI 一跳/两跳、三图交互），**这些结果的脚本不在本仓库**。
@@ -21,6 +23,7 @@
 | 9 | M5.2 本地工程修复（A–H 工单） | 2026-12-04 | [`docs/CoFi-Gene-local-agent-guide.md`](CoFi-Gene-local-agent-guide.md) | 本次工作区（未提交前） | `scripts/run_experiments.py`、`scripts/run_robustness.py`、`scripts/make_figures.py`、`src/cofi_gene/{train,evaluate,gene_ids,dataset,audit,aggregate,feedback_report}.py`、`src/cofi_gene/models/{__init__,gcn}.py` | — | `python -m pytest -q` → **426 passed, 1 skipped**（CUDA 用例 skip） |
 | 10 | M6 下游入口（主指标 + 三个对照） | 2026-12-04 | [`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`](M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md) | 本次工作区（未提交前） | `scripts/run_downstream_de.py`、`src/cofi_gene/downstream.py` | `runs/m6_downstream/<run_name>/` | **合成数据 1–2 epoch + 18 个用例**；真实数据待 `real_v1_1`/PIE |
 | 11 | Week 6 下游矩阵 + Week 8 交付表格 | 2026-12-04 | 本文 §「Week 6 / Week 8 补齐」 | 本次工作区（未提交前） | `scripts/run_downstream_de.py --models/--seeds`（矩阵模式）、`scripts/make_report_tables.py` | `runs/m6/<matrix>/downstream_summary.json`、`runs/report/tables/` | 合成数据 2×2 矩阵 + 四张表端到端；`tests/test_downstream.py`、`tests/test_week8_report_tables.py` |
+| 12 | **中期报告草稿**（Proposal / Related Work / Preliminary Results） | 2026-12-08 | [`docs/MIDTERM_REPORT_2026-12-08.md`](MIDTERM_REPORT_2026-12-08.md) | 本工作区，仓库基线 `16c1388` | 只读性汇总，正式图表仍由 `scripts/make_report_tables.py`、`scripts/make_figures.py` 生成 | — | **无新增代码/数字**：所有真实数据数字转录自上面第 1、4–8 行报告，均标注实现版本（`legacy` / `source_specific_v2`）与种子数 |
 
 **上机执行入口**：[`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](FINAL_TRAINING_RUNBOOK_2026-12-04.md) 是服务器端
 一次跑完「数据审计 → Stage 1/2/3/4/5 → 聚合与三类图 → 下游 M6」的顺序表（含判据与故障处理）；
