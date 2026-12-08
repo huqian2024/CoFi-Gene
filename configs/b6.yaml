@@ -2,6 +2,8 @@
 # 与 B5 共用同一 optim/data/runtime（来自 _base.yaml），只多一次反馈步：
 #   p = sigmoid(detach(head(H^(1))))，w' = clamp(w*(1+alpha*(2p-1)), (1-margin)w, (1+margin)w)
 # 只重加权「已遮蔽的训练编码图」的既有边，不补边（D-022）；反馈模块无参数。
+# ⚠ 用 `--model-implementation source_specific_v2` 跑 B6 时，`attention_residual: false`
+#   会被 `cofi_gene.config` 拒绝（v2 强制打开自身视图残差）；请删掉该行或改成 true。
 base: _base.yaml
 model:
   name: b6

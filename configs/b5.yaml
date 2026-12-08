@@ -4,6 +4,9 @@
 # 不写 attention_dropout：让它跟随 model.dropout，保证与 B4 的正则强度一致。
 # attention_residual 见 docs/DECISIONS.md D-020：AGENTS.md 4.2 提到残差，
 # 本周指令的公式未含残差，因此默认关闭并显式记录，待两人确认。
+# ⚠ 用 `--model-implementation source_specific_v2` 跑 B5 时，本键为 false 会被
+#   `cofi_gene.config` 直接拒绝（v2 强制打开自身视图残差）。届时请**删掉这一行**
+#   或改成 true（v2 分支会强制 True）；不要用 strict=False 之类的方式绕过。
 base: _base.yaml
 model:
   name: b5
