@@ -366,8 +366,8 @@ cleanest fusion result so far;
 (iii) in the downstream task the fused representation is worth $+0.0225$ per-target AP over the text prior and
 $+0.0067$ over a zero-target control when placed in the target slot;
 (iv) combining the representation with the frequency prior as a residual, or using it for neighbour retrieval,
-moves the main downstream metric in the right direction ($0.3231 \rightarrow 0.3298$ and
-$0.3062 \rightarrow 0.3386$).
+moves the main downstream metric in the right direction ($0.3231 \rightarrow 0.3293$ over three seeds, and
+$0.3062 \rightarrow 0.3386$ on validation).
 
 \subsection{Upstream link prediction}
 
@@ -638,34 +638,36 @@ representation correct the prior rather than replace it:
 \end{equation}
 The prior is computed out-of-fold over training targets (five folds) so that the residual cannot memorise the
 training frequency, and because the last layer starts at zero, epoch 0 reproduces the frequency baseline
-exactly. Any gain is therefore attributable to the representation. Table~\ref{tab:residual} reports the first
-runs (single seed).
+exactly. Any gain is therefore attributable to the representation. Table~\ref{tab:residual} reports three MLP
+seeds per representation, and the gain is positive for every seed.
 
 \begin{table}[h]
 \centering
 \small
 \begin{tabular}{@{}lcccc@{}}
 \toprule
-Target-side representation & best epoch & validation per-target AP & test per-target AP & test pooled AP \\
+Target-side representation & test per-target AP & $\Delta$ vs prior & test pooled AP & permuted target \\
 \midrule
-Frequency prior alone & --- & 0.3062 & 0.3231 & 0.2772 \\
-B0 + residual & 0 & 0.3062 & 0.3231 & 0.2772 \\
-B1 + residual & 1 & 0.3128 & $\mathbf{0.3298}$ & $\mathbf{0.3879}$ \\
-B6 + residual (source-specific) & 1 & $\mathbf{0.3168}$ & 0.3284 & 0.3777 \\
+Frequency prior alone & 0.3231 & --- & 0.2772 & --- \\
+B0 + residual & $0.3231 \pm 0.0000$ & $+0.0000$ & 0.2772 & 0.3231 \\
+B1 + residual & $\mathbf{0.3293 \pm 0.0008}$ & $\mathbf{+0.0061}$ & 0.3719 & 0.3038 \\
+B6 + residual (source-specific) & $0.3287 \pm 0.0018$ & $+0.0056$ & $\mathbf{0.3780}$ & 0.3099 \\
 \bottomrule
 \end{tabular}
-\caption{Residual on top of the frequency prior. All three models reproduce the prior at epoch 0; the graph
-representations then add $+0.0067$ and $+0.0053$ test AP over the prior, and both lose that gain when target
-identities are permuted.}
+\caption{Residual on top of the frequency prior, three MLP seeds (mean $\pm$ sample standard deviation). Every
+model reproduces the prior at epoch 0; the selected epoch is 1--2 for both graph representations and 0 for B0.
+All three seeds of B1 and of B6 exceed the prior, and permuting target identities removes the gain.}
 \label{tab:residual}
 \end{table}
 
-Both graph representations improve on the strongest prior we have: $0.3231 \rightarrow 0.3298$ for the
-experiment-channel representation and $0.3231 \rightarrow 0.3284$ for the attention-plus-feedback one, with the
-pooled AP rising from $0.2772$ to $0.3879$ and $0.3777$. The gains are small, but this is the first
-configuration in which a learned representation moves the main metric in the right direction; permuting target
-identities removes the gain ($0.3053$ and $0.3092$), so it depends on the target representation. One seed cannot
-separate B1 from B6 here (validation prefers B6, test prefers B1), which is one of the two runs we are scaling.
+Both graph representations improve on the strongest prior we have: $0.3231 \rightarrow 0.3293$ for the
+experiment-channel representation and $0.3231 \rightarrow 0.3287$ for the attention-plus-feedback one, with the
+pooled AP rising from $0.2772$ to $0.3719$ and $0.3780$. The gains are small, but this is the first
+configuration in which a learned representation moves the main metric in the right direction, it holds for all
+three seeds, and permuting target identities removes it ($0.3038$ and $0.3099$), so it depends on the target
+representation. The two representations are not separated by this experiment: B6 $-$ B1 is
+$-0.0005$ on average with the sign flipping across seeds ($-0.0014$, $-0.0025$, $+0.0024$), which is a
+statement about three samples of one frozen checkpoint rather than about the two architectures.
 
 A second, training-free route uses the same feature space for retrieval: for each validation target, its 16 most
 similar \emph{training} targets are found in B0 space and their measured DE profiles correct the frequency
