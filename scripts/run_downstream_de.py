@@ -61,10 +61,12 @@ if str(ROOT / "src") not in sys.path:  # allow running without installation
 from cofi_gene.downstream import (DEFAULT_FOLDS, DEFAULT_FOLD_SEED,  # noqa: E402
                                   DEFAULT_MLP, DEFAULT_NEIGHBORS, DEFAULT_NEIGHBOR_SEED,
                                   DEFAULT_TAU, DOWNSTREAM_MODES, DOWNSTREAM_RUN_MODES,
-                                  NEIGHBOR_MODE, PRIOR_PROBABILITY_CLIP,
+                                  NEIGHBOR_FEATURE_COLUMNS, NEIGHBOR_MODE,
+                                  PRIOR_PROBABILITY_CLIP,
                                   FrequencyBaseline, assert_target_groups_disjoint,
                                   build_neighbor_reference, build_rows, compare_scores,
                                   evaluate_scores, load_de_rows, load_de_rows_restricted,
+                                  neighbor_prior_features,
                                   out_of_fold_logit_prior, per_target_ap,
                                   permute_target_assignment, score_neighbor_rows,
                                   score_rows, split_masks, train_mlp)
@@ -240,32 +242,36 @@ def resolve_end_pair(dataset, args, checkpoint=None, response_checkpoint=None) -
 
 
 def _ablate_targets(rows, mask, target_matrix, response_matrix, model, args,
-                    prior_logit=None) -> dict:
+                    prior_logit=None, extra_features=None) -> dict:
     """Diagnostic: the same trained MLP with the target block zeroed at scoring time.
 
     Only the *target representation* changes. In ``frequency_residual`` mode the
     per-row prior is kept exactly as it is, because it is a function of the real
-    (cell line, response gene) pair, not of the target embedding.
+    (cell line, response gene) pair, not of the target embedding. The neighbour-prior
+    columns (``extra_features``) are per row for the same reason.
     """
     import numpy as np
 
     scores = score_rows(model, rows, mask, np.zeros_like(target_matrix), response_matrix,
                         batch_size=args.batch_size, device=args.device,
-                        prior_logit=prior_logit)
+                        prior_logit=prior_logit, extra_features=extra_features)
     return {"kind": "zero-target (scoring only)",
             **evaluate_scores(rows.subset(mask), scores, include_per_target=False)}
 
 
 def _permuted_control(rows, mask, target_matrix, response_matrix, model, args,
-                      prior_logit=None) -> dict:
+                      prior_logit=None, extra_features=None) -> dict:
     """Diagnostic: score with the *wrong* target embedding (fixed-point-free, k seeds)."""
     import numpy as np
 
     subset = rows.subset(mask)
     everything = np.ones(len(subset), dtype=bool)
     # The priors are per original row and depend on (cell line, response gene) only,
-    # so the permuted target never gets someone else's frequency.
+    # so the permuted target never gets someone else's frequency. The neighbour
+    # columns are sliced the same way for the same reason.
     subset_prior = None if prior_logit is None else np.asarray(prior_logit)[mask]
+    subset_extra = (None if extra_features is None
+                    else np.asarray(extra_features)[mask])
     per_permutation = []
     for offset in range(max(1, int(args.permutations))):
         permuted = permute_target_assignment(subset, everything,
@@ -278,7 +284,7 @@ def _permuted_control(rows, mask, target_matrix, response_matrix, model, args,
                                stats=subset.stats)
         scores = score_rows(model, swapped, everything, target_matrix, response_matrix,
                             batch_size=args.batch_size, device=args.device,
-                            prior_logit=subset_prior)
+                            prior_logit=subset_prior, extra_features=subset_extra)
         per_permutation.append(
             evaluate_scores(swapped, scores, include_per_target=False)["macro_target_ap"])
     return {"kind": "permuted-target",
@@ -329,8 +335,21 @@ def _prepare(plan: dict, args, de_tables: dict, p_adj_threshold: float,
         print(f"[downstream] rows={len(rows)} train={int(masks['train'].sum())} "
               f"val={int(masks['val'].sum())} test={int(masks['test'].sum())} "
               f"targets={np.unique(rows.target_index).size}", flush=True)
+    residual_features = None
+    if getattr(args, "residual_features", "none") == "neighbor":
+        # Retrieval signal as an input column of the residual head: every row is
+        # scored by a bank that excludes its own target (out-of-fold on train).
+        residual_features = neighbor_prior_features(
+            rows, masks, dataset.X, k=int(args.neighbors), tau=float(args.neighbor_tau),
+            smoothing=float(args.prior_smoothing), n_folds=int(args.prior_folds),
+            fold_seed=int(args.prior_fold_seed),
+            batch_size=int(args.neighbor_batch_size))
+        if args.verbose:
+            print(f"[downstream] neighbour features: columns={residual_features['columns']} "
+                  f"k={residual_features['k']} tau={residual_features['tau']} "
+                  f"supported={residual_features['fraction_supported']:.3f}", flush=True)
     return {"dataset": dataset, "flat": flat, "rows": rows, "masks": masks,
-            "prior": prior}
+            "prior": prior, "residual_features": residual_features}
 
 
 def _prepare_neighbor_rows(plan: dict, args, de_tables: dict, p_adj_threshold: float,
@@ -535,18 +554,24 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
               f"response={blocks['response']['source']} width={target_matrix.shape[1]} "
               f"mode={args.downstream_mode}", flush=True)
 
+    neighbour = prepared.get("residual_features")
+    extra_features = None if neighbour is None else neighbour["features"]
+    if args.residual_features != "none" and args.downstream_mode != "frequency_residual":
+        raise ValueError("--residual-features is an input of the residual head; it "
+                         "needs --downstream-mode frequency_residual")
+
     trained = train_mlp(rows, masks, target_matrix, response_matrix,
                         hidden=tuple(args.hidden), lr=args.lr, epochs=args.epochs,
                         patience=args.patience, batch_size=args.batch_size,
                         dropout=args.dropout, seed=args.seed, device=args.device,
                         verbose=args.verbose, downstream_mode=args.downstream_mode,
-                        prior_logit=prior_logit)
+                        prior_logit=prior_logit, extra_features=extra_features)
     model = trained["model"]
 
     def mlp_block(mask) -> tuple:
         scores = score_rows(model, rows, mask, target_matrix, response_matrix,
                             batch_size=args.batch_size, device=args.device,
-                            prior_logit=prior_logit)
+                            prior_logit=prior_logit, extra_features=extra_features)
         return rows.subset(mask), scores
 
     val_rows, val_scores = mlp_block(masks["val"])
@@ -617,6 +642,25 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
     else:
         payload["notes"].append(
             "downstream_mode=plain_mlp: no frequency prior is added to the logits")
+    if neighbour is not None:
+        payload["residual_features"] = {
+            "kind": "neighbor_prior",
+            "columns": neighbour["columns"],
+            "k": neighbour["k"],
+            "tau": neighbour["tau"],
+            "smoothing": neighbour["smoothing"],
+            "n_folds": neighbour["n_folds"],
+            "fold_seed": neighbour["fold_seed"],
+            "folds": neighbour["folds"],
+            "fraction_supported": neighbour["fraction_supported"],
+            "mean_n_minus_p": neighbour["mean_n_minus_p"],
+            "leakage": "train rows are scored out-of-fold; val/test rows use the full "
+                       "training bank, which their target groups are disjoint from",
+        }
+        payload["notes"].append(
+            "residual_features=neighbor: [p, n, n-p, supported] are appended to the MLP "
+            "input, so the retrieval signal enters the residual rather than replacing "
+            "the prior")
 
     if not args.no_frequency_baseline:
         baseline = FrequencyBaseline.fit(rows, masks["train"])
@@ -645,10 +689,12 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
     if "zero-target" in args.controls:
         payload["baselines"]["zero_target_scoring"] = {
             "test": _ablate_targets(rows, masks["test"], target_matrix, response_matrix,
-                                    model, args, prior_logit=prior_logit)}
+                                    model, args, prior_logit=prior_logit,
+                                    extra_features=extra_features)}
     if "permuted-target" in args.controls:
         control = _permuted_control(rows, masks["test"], target_matrix, response_matrix,
-                                    model, args, prior_logit=prior_logit)
+                                    model, args, prior_logit=prior_logit,
+                                    extra_features=extra_features)
         payload["baselines"]["permuted_target"] = {"test": control}
         payload["comparisons"]["test_vs_permuted_target"] = {
             "n_targets": payload["test"]["n_targets_scored"],
@@ -815,6 +861,16 @@ def _expectation(plan: dict, args, checkpoint, response_checkpoint) -> dict:
         prior = {"n_folds": int(args.prior_folds),
                  "fold_seed": int(args.prior_fold_seed),
                  "smoothing": float(args.prior_smoothing)}
+    residual_features = None
+    if getattr(args, "residual_features", "none") == "neighbor":
+        # The neighbour columns are inputs of the residual, so they belong to the
+        # cell's identity: a cell trained with a different k/tau/fold split is a
+        # different cell.
+        residual_features = {"kind": "neighbor_prior", "k": int(args.neighbors),
+                             "tau": float(args.neighbor_tau),
+                             "smoothing": float(args.prior_smoothing),
+                             "n_folds": int(args.prior_folds),
+                             "fold_seed": int(args.prior_fold_seed)}
     return {
         "dataset": str(plan["dataset"]),
         "dataset_sha256": _dataset_digest(plan["dataset"]),
@@ -838,6 +894,7 @@ def _expectation(plan: dict, args, checkpoint, response_checkpoint) -> dict:
         "controls": sorted(args.controls),
         "permutations": int(args.permutations),
         "frequency_baseline": not args.no_frequency_baseline,
+        "residual_features": residual_features,
     }
 
 
@@ -974,6 +1031,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prior-smoothing", type=float, default=2.0,
                         help="frequency_residual: pseudo-counts of the shrinkage "
                              "(same formula as the reported frequency baseline)")
+    parser.add_argument("--residual-features", choices=("none", "neighbor"),
+                        default="none",
+                        help="frequency_residual: 'neighbor' appends the per-row "
+                             "neighbour prior [p, n, n-p, supported] to the residual "
+                             "MLP input (out-of-fold on training targets; reuses "
+                             "--neighbors/--neighbor-tau/--prior-folds)")
     parser.add_argument("--neighbors", type=int, default=DEFAULT_NEIGHBORS,
                         help="neighbor_frequency: K nearest training targets "
                              f"(default {DEFAULT_NEIGHBORS}, fixed for this round)")
@@ -1049,6 +1112,13 @@ def main(argv: list[str] | None = None) -> int:
             "frequency_baseline": not args.no_frequency_baseline,
             "downstream_mode": args.downstream_mode,
             "prior": prior_plan,
+            "residual_features": (None if args.residual_features == "none" else
+                                  {"kind": "neighbor_prior",
+                                   "columns": list(NEIGHBOR_FEATURE_COLUMNS),
+                                   "k": int(args.neighbors),
+                                   "tau": float(args.neighbor_tau),
+                                   "n_folds": int(args.prior_folds),
+                                   "fold_seed": int(args.prior_fold_seed)}),
             "label_rule": {"p_adj_threshold": p_adj_threshold,
                            "min_abs_log2fc": min_abs_log2fc},
             "budget": {"epochs": args.epochs, "batch_size": args.batch_size,
@@ -1098,6 +1168,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--prior-folds must be >= 2")
     if args.prior_smoothing <= 0:
         parser.error("--prior-smoothing must be > 0")
+    if args.residual_features != "none":
+        if args.downstream_mode != "frequency_residual":
+            parser.error("--residual-features is an input column of the residual head; "
+                         "it needs --downstream-mode frequency_residual")
+        if args.downstream_mode == NEIGHBOR_MODE:
+            parser.error("neighbor_frequency already scores the neighbour prior "
+                         "directly; --residual-features applies to frequency_residual")
+        if int(args.neighbors) < 1:
+            parser.error("--neighbors must be >= 1")
+        if float(args.neighbor_tau) <= 0.0:
+            parser.error("--neighbor-tau must be > 0 (support 0 must return the prior)")
     if args.dry_run:
         print(json.dumps(plan, indent=2, sort_keys=True, default=str))
         return 0

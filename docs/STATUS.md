@@ -1,7 +1,8 @@
 # 项目状态（每次合并 PR 后更新）
 
-最后更新：2026-12-08（新增**中期报告草稿** [`docs/MIDTERM_REPORT_2026-12-08.md`](MIDTERM_REPORT_2026-12-08.md)，
-Proposal / Related Work / Preliminary Results，**只汇总结论、无新增代码与数字**；本机 `pytest -q` → `430 passed, 1 skipped`）。
+最后更新：2026-12-08（① 新增**中期报告草稿** [`docs/MIDTERM_REPORT_2026-12-08.md`](MIDTERM_REPORT_2026-12-08.md)
+与提交版 [`MIDTERM_REPORT_2026-12-08.tex`](MIDTERM_REPORT_2026-12-08.tex)；② 新增**实现版本 `selective_v3`**
+与训练预算开关、下游残差检索特征，全部默认关闭、逐位等价于旧版本，`pytest -q` → `462 passed, 1 skipped`）。
 上一次工程状态：2026-12-04（**M5.2 本地工程修复 A–H 完成**，CPU 无 CUDA；
 服务器 11-30 / 12-02 / 12-03 / 12-04 / 12-06 的报告已登记到下方索引，但其**源码与产物仍未入库**）。
 
@@ -24,6 +25,7 @@ Proposal / Related Work / Preliminary Results，**只汇总结论、无新增代
 | 10 | M6 下游入口（主指标 + 三个对照） | 2026-12-04 | [`docs/M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md`](M6_DOWNSTREAM_ENTRYPOINT_2026-12-04.md) | 本次工作区（未提交前） | `scripts/run_downstream_de.py`、`src/cofi_gene/downstream.py` | `runs/m6_downstream/<run_name>/` | **合成数据 1–2 epoch + 18 个用例**；真实数据待 `real_v1_1`/PIE |
 | 11 | Week 6 下游矩阵 + Week 8 交付表格 | 2026-12-04 | 本文 §「Week 6 / Week 8 补齐」 | 本次工作区（未提交前） | `scripts/run_downstream_de.py --models/--seeds`（矩阵模式）、`scripts/make_report_tables.py` | `runs/m6/<matrix>/downstream_summary.json`、`runs/report/tables/` | 合成数据 2×2 矩阵 + 四张表端到端；`tests/test_downstream.py`、`tests/test_week8_report_tables.py` |
 | 12 | **中期报告草稿**（Proposal / Related Work / Preliminary Results） | 2026-12-08 | [`docs/MIDTERM_REPORT_2026-12-08.md`](MIDTERM_REPORT_2026-12-08.md)（内部版，含复现口径）与 [`MIDTERM_REPORT_2026-12-08.tex`](MIDTERM_REPORT_2026-12-08.tex)（**提交版 LaTeX，无复现细节**） | 本工作区，仓库基线 `16c1388` | 只读性汇总，正式图表仍由 `scripts/make_report_tables.py`、`scripts/make_figures.py` 生成 | — | **无新增代码/数字**：所有真实数据数字转录自上面第 1、4–8 行报告；`.tex` 版按课程结构重写，数字与 `.md` 一致 |
+| 13 | **selective_v3 + 训练预算开关 + 残差检索特征**（代码） | 2026-12-08 | [`docs/SELECTIVE_V3_IMPLEMENTATION_2026-12-08.md`](SELECTIVE_V3_IMPLEMENTATION_2026-12-08.md)（决策 D-047/D-048/D-049） | 本工作区 | `python -m cofi_gene.train --config configs/b4_v3.yaml`（B5–B7 同名）、`scripts/run_downstream_de.py --downstream-mode frequency_residual --residual-features neighbor` | `runs/<v3 run>/`、`runs/m6/residual_neighbor/<run>/` | `pytest -q` → **462 passed, 1 skipped**（+32）；逐模型等价、门控梯度来源、候选池、折外特征均有用例 |
 
 **上机执行入口**：[`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](FINAL_TRAINING_RUNBOOK_2026-12-04.md) 是服务器端
 一次跑完「数据审计 → Stage 1/2/3/4/5 → 聚合与三类图 → 下游 M6」的顺序表（含判据与故障处理）；
@@ -36,7 +38,25 @@ Proposal / Related Work / Preliminary Results，**只汇总结论、无新增代
   但它与服务器 `codex/m6-downstream` 不是同一份代码，两边数字不可互换，必须重跑才能对齐。
 - 第 9/10 行是工程与入口开发，**没有新增模型**：B0–B7 范围不变，合成用例只作代码证据，不代表真实数据结论。
 
-## 当前事实与容易读错的点（2026-12-04）
+## 2026-12-08 `selective_v3` + 训练预算开关 + 残差检索特征（**只有代码与合成用例；本轮未训练真实数据**）
+
+方向来自中期报告的四条实测结论（融合未超单图 / 2 候选注意力落后 / 17-of-24 预算饱和 / 下游靠先验）。
+本轮**不新增模型编号**（仍是 B0–B7），只加一个实现版本与三个默认关闭的开关；详见
+[`docs/SELECTIVE_V3_IMPLEMENTATION_2026-12-08.md`](SELECTIVE_V3_IMPLEMENTATION_2026-12-08.md) 与决策 **D-047/D-048/D-049**。
+
+| 项 | 内容 |
+| --- | --- |
+| 上游架构 A1 | `model.export_gate: true` → 导出改成 `(1+s)⊙E_A+(1−s)⊙E_B`，`s=tanh(W_g[Z_A;Z_B]+b_g)` **零初始化**（起点精确等于 v2 的和，`s=±1` 退化为单视图）。只改导出，不改编码器、头与监督 |
+| 上游架构 A2 | `model.attention_candidates: bank` → B5/B6 候选池 2→4（`own, cross, (h_A+h_B)/2, h_A−h_B`）；只有 `mean`/`diff` 的 K/V 是新参数 |
+| 训练 B | `optim.lr_schedule {none,cosine}`、`optim.export_loss_weight`（导出门控唯一的梯度来源，只读训练边）、`optim.record_budget`（写 `budget.saturated/epochs_used/final_lr`）；三者都不进 `DEFAULTS`，未开启时 `metrics.json` 键集不变 |
+| 下游 C | `--downstream-mode frequency_residual --residual-features neighbor`：把检索先验做成残差头的输入列 `[p, n, n−p, supported]`，训练行**折外**、验证/测试用全训练库 |
+| 新增文件 | `src/cofi_gene/models/export_gate.py`、`tests/test_selective_v3.py`、`tests/test_downstream_residual_features.py`、`configs/b4_v3.yaml`–`b7_v3.yaml` |
+| 追加（未改写原逻辑） | `models/attention.py`、`models/__init__.py`、`config.py`、`train.py`、`downstream.py`、`scripts/run_downstream_de.py` |
+| 等价性判据 | 两开关默认时 B4–B7 与 `source_specific_v2` 的 `state_dict` 键相同、可 strict 互装、`forward`/`encode` **`torch.equal`**；同种子端到端训练 loss 与 test 相等；`b0–b7` 的 resolved hash 实测未变 |
+| 测试 | `pytest -q` → **462 passed, 1 skipped**（430 → 462，+32）；`configs/b{4,5,6,7}_v3.yaml` 逐个 build 通过 |
+| **未做** | 真实数据上的 v3 训练/评估、`s` 的分布统计、bank 是否真的解决注意力落后、残差×检索的真实 AP |
+
+
 
 - **报告已完成的运行，不等于 main 上待运行的格子。** 11-30 报告记载服务器完成了数据审计、48 次上游训练、8 次冻结评估，
   并在修正权重上复测了一轮下游；12-03 报告使用**一个上游种子 × 三个下游 MLP 种子**。这些运行都发生在服务器，脚本未入库。

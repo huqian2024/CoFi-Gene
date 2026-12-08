@@ -1,0 +1,11 @@
+# selective_v3 on B7 (gate + one-step feedback): the gate route with an export gate.
+#
+#   python -m cofi_gene.train --config configs/b7_v3.yaml --seed 42
+base: b7.yaml
+model:
+  implementation: selective_v3
+  export_gate: true
+optim:
+  lr_schedule: cosine
+  export_loss_weight: 0.1
+  record_budget: true

@@ -110,6 +110,13 @@ def build_model_from_checkpoint(checkpoint: dict, feature_dim: int,
                                                               False)),
                         feedback_alpha=float(model_cfg.get("feedback_alpha", 0.1)),
                         feedback_margin=float(model_cfg.get("feedback_margin", 0.5)),
+                        # selective_v3 switches (2026-12-08). Absent keys keep the
+                        # defaults, so every legacy/v2 checkpoint rebuilds exactly as
+                        # before; a v3 checkpoint that switched them on is rebuilt with
+                        # them on, so the strict load below still means something.
+                        export_gate=bool(model_cfg.get("export_gate", False)),
+                        attention_candidates=str(model_cfg.get("attention_candidates",
+                                                               "two")),
                         implementation=implementation,
                         ).to(torch.device(device))
     try:

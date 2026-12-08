@@ -1,0 +1,17 @@
+# selective_v3 on B6 (attention + one-step feedback): bank + export gate.
+#
+#   python -m cofi_gene.train --config configs/b6_v3.yaml --seed 42
+#
+# B6 (v2/v3) fuses first, scores the fused per-channel vector, reweights, then encodes
+# and fuses once more; `attention_residual: true` is required for the same reason as
+# in configs/b5_v3.yaml.
+base: b6.yaml
+model:
+  implementation: selective_v3
+  attention_residual: true
+  attention_candidates: bank
+  export_gate: true
+optim:
+  lr_schedule: cosine
+  export_loss_weight: 0.1
+  record_budget: true

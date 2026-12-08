@@ -43,6 +43,25 @@ Two implementation revisions exist (``model.implementation``):
     sees the cross-view representation. Everything else (encoders, heads, budget)
     is shared, and the two revisions are separate checkpoint semantics: a state
     dict of one is never silently reinterpreted as the other.
+
+``selective_v3`` (default off, 2026-12-08)
+    ``source_specific_v2`` plus two *optional, individually switchable* extensions
+    that target the two findings of the midterm report (``docs/STATUS.md``):
+
+    * ``model.export_gate: true`` -- the downstream export is no longer the fixed
+      sum ``E_A + E_B`` but :class:`ViewSelectionReadout`'s per-gene signed weight
+      ``(1 + s) E_A + (1 - s) E_B``. The gate is zero-initialised, so an untrained
+      gate returns **exactly** the v2 sum; the trainer's optional
+      ``optim.export_loss_weight`` is what gives it a gradient.
+    * ``model.attention_candidates: bank`` -- B5/B6 attend over four candidates
+      (own, cross, view-mean, view-contrast) instead of two, which widens the
+      softmax's selection space instead of its width.
+
+    With both switches at their defaults (``export_gate: false``,
+    ``attention_candidates: two``) the revision is *bit-identical* to
+    ``source_specific_v2``: same modules, same keys, same arithmetic. The switches
+    are refused under ``legacy``/``source_specific_v2`` rather than being silently
+    ignored.
 """
 
 from __future__ import annotations
@@ -50,9 +69,11 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from ..config import (CHANNEL_SETS, MODEL_IMPLEMENTATIONS,
-                      SOURCE_IMPLEMENTATION_MODELS, SOURCE_SPECIFIC_IMPLEMENTATION)
-from .attention import CrossGraphAttention
+from ..config import (CHANNEL_SETS, MODEL_IMPLEMENTATIONS, SELECTIVE_IMPLEMENTATION,
+                      SOURCE_IMPLEMENTATION_MODELS, SOURCE_IMPLEMENTATIONS,
+                      SOURCE_SPECIFIC_IMPLEMENTATION)
+from .attention import CANDIDATE_MODES, CrossGraphAttention
+from .export_gate import ViewSelectionReadout
 from .feedback import (DEFAULT_ALPHA, DEFAULT_MARGIN, EdgeWeightFeedback,
                        feedback_weights, validate_encoder_graph)
 from .fusion import ConcatFusion, GatedFusion, SourceReadout
@@ -61,7 +82,9 @@ from .heads import build_edge_head, decode_pairs
 
 __all__ = ["UpstreamModel", "build_model", "IMPLEMENTED_MODELS", "PLANNED_MODELS",
            "FEEDBACK_MODELS", "BASE_MODEL_OF", "CROSS_VIEW_MODELS",
-           "MODEL_IMPLEMENTATIONS", "SOURCE_SPECIFIC_IMPLEMENTATION"]
+           "MODEL_IMPLEMENTATIONS", "SOURCE_SPECIFIC_IMPLEMENTATION",
+           "SELECTIVE_IMPLEMENTATION", "SOURCE_IMPLEMENTATIONS", "CANDIDATE_MODES",
+           "ViewSelectionReadout"]
 
 IMPLEMENTED_MODELS = ("b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7")
 #: Nothing is refused any more; kept so callers/tests can still ask the registry.
@@ -114,7 +137,9 @@ class UpstreamModel(nn.Module):
                  attention_residual: bool = False,
                  feedback_alpha: float = DEFAULT_ALPHA,
                  feedback_margin: float = DEFAULT_MARGIN,
-                 implementation: str = "legacy") -> None:
+                 implementation: str = "legacy",
+                 export_gate: bool = False,
+                 attention_candidates: str = "two") -> None:
         super().__init__()
         if name not in IMPLEMENTED_MODELS:
             raise NotImplementedError(
@@ -122,12 +147,26 @@ class UpstreamModel(nn.Module):
         if implementation not in MODEL_IMPLEMENTATIONS:
             raise ValueError(f"implementation must be one of {MODEL_IMPLEMENTATIONS}, "
                              f"got {implementation!r}")
-        # Only the fused models have a per-source representation to read out; the
-        # legacy path of B0-B3 is unaffected either way.
-        self.source_specific = implementation == SOURCE_SPECIFIC_IMPLEMENTATION
+        # Both source-specific revisions share the split read-out; only
+        # ``selective_v3`` may switch the two new extensions on.
+        self.source_specific = implementation in SOURCE_IMPLEMENTATIONS
+        self.selective = implementation == SELECTIVE_IMPLEMENTATION
         if self.source_specific and name not in SOURCE_IMPLEMENTATION_MODELS:
             raise ValueError(f"implementation={implementation!r} applies to "
                              f"{SOURCE_IMPLEMENTATION_MODELS} only, got {name!r}")
+        if attention_candidates not in CANDIDATE_MODES:
+            raise ValueError(f"attention_candidates must be one of {CANDIDATE_MODES}, "
+                             f"got {attention_candidates!r}")
+        # An extension that is silently ignored is worse than one that is refused:
+        # both switches belong to ``selective_v3`` only.
+        if not self.selective and (export_gate or attention_candidates != "two"):
+            raise ValueError(
+                "model.export_gate / model.attention_candidates require "
+                f"model.implementation={SELECTIVE_IMPLEMENTATION!r}; got "
+                f"implementation={implementation!r}, export_gate={export_gate}, "
+                f"attention_candidates={attention_candidates!r}")
+        self.export_gate_enabled = bool(export_gate)
+        self.attention_candidates = attention_candidates
         self.name = name
         self.implementation = implementation
         # B6/B7 are B5/B4 plus a feedback step; everything else about them is shared.
@@ -138,8 +177,10 @@ class UpstreamModel(nn.Module):
         self.fusion_kind = _FUSION_KIND[name]
         self.output_projection = None
         self.input_projection = None
-        #: ``[N, hidden] -> [N, fusion_dim]`` split read-out (v2 B4-B7 only).
+        #: ``[N, hidden] -> [N, fusion_dim]`` split read-out (v2/v3 B4-B7 only).
         self.readout = None
+        #: ``selective_v3`` only: per-gene view selection on the exported vector.
+        self.export_gate = None
 
         if name == "b0":
             self.input_projection = (nn.Identity() if feature_dim == fusion_dim
@@ -157,7 +198,7 @@ class UpstreamModel(nn.Module):
             elif self.base_name == "b4":
                 # Feature-wise gate. Legacy: one fused H, already [N, fusion_dim]-wide
                 # because hidden_dim == fusion_dim (both 128) and no extra projection.
-                # v2: Z_A = H_A + M, Z_B = H_B + M, then the split read-out.
+                # v2/v3: Z_A = H_A + M, Z_B = H_B + M, then the split read-out.
                 self.fusion = GatedFusion(hidden_dim, num_sources=len(self.channels))
                 if self.source_specific:
                     self.readout = SourceReadout(hidden_dim, self.channels, fusion_dim)
@@ -165,13 +206,13 @@ class UpstreamModel(nn.Module):
                 else:
                     self.output_dim = hidden_dim
             elif self.base_name == "b5":
-                # v2 explicitly enables the attention residual so Z_A/Z_B each keep
+                # v2/v3 explicitly enable the attention residual so Z_A/Z_B each keep
                 # their own-view representation (required by the split read-out).
                 residual = True if self.source_specific else bool(attention_residual)
                 self.fusion = CrossGraphAttention(
                     hidden_dim, self.channels, num_heads=attention_heads,
                     dropout=dropout if attention_dropout is None else attention_dropout,
-                    residual=residual)
+                    residual=residual, candidate_mode=attention_candidates)
                 # Z_A / Z_B -> [Z_A ; Z_B] (2d) -> 128 (AGENTS.md 4.2).
                 if self.source_specific:
                     self.readout = SourceReadout(hidden_dim, self.channels, fusion_dim)
@@ -179,6 +220,11 @@ class UpstreamModel(nn.Module):
                     self.output_projection = ConcatFusion(hidden_dim,
                                                           len(self.channels), fusion_dim)
                 self.output_dim = fusion_dim
+            if self.readout is not None and self.export_gate_enabled:
+                # Reads the fused per-source vectors, writes the same width as the
+                # read-out parts, so the export stays a single [N, fusion_dim] vector.
+                self.export_gate = ViewSelectionReadout(hidden_dim, self.output_dim,
+                                                        self.channels)
         # The edge head always decodes the *final* [N, output_dim] embedding, so
         # no model carries an untrained projection between embedding and decoder.
         self.head_dim = self.output_dim
@@ -441,10 +487,50 @@ class UpstreamModel(nn.Module):
         return self._restore_source_rows(sources)
 
     def _readout(self, sources: dict[str, torch.Tensor]):
-        """``({channel: E_channel}, E_export)`` from the split read-out."""
+        """``({channel: E_channel}, E_export)`` from the split read-out.
+
+        ``selective_v3`` with ``model.export_gate`` replaces only the exported
+        vector; the per-channel parts (what each channel's BCE scores) are returned
+        unchanged, so the gate cannot change the supervision.
+        """
         if self.readout is None:                # pragma: no cover - constructor guard
             raise RuntimeError(f"model {self.name!r} has no source read-out")
-        return self.readout(sources)
+        parts, export = self.readout(sources)
+        if self.export_gate is not None:
+            parts, export = self.export_gate(parts, sources)
+        return parts, export
+
+    @property
+    def has_export_gate(self) -> bool:
+        """True when the export is a learned per-gene view selection (v3 only)."""
+        return self.export_gate is not None
+
+    def forward_with_export(self, x: torch.Tensor,
+                            adjacencies: dict[str, torch.Tensor]):
+        """``(channel -> scoring tensor, export vector or None)`` in **one** pass.
+
+        Same arithmetic as :meth:`forward` -- both call :meth:`_run` -- but it also
+        returns the vector :meth:`encode` would hand downstream, so the trainer can
+        put the export into the loss without a second encoder run or a second
+        dropout draw (the D-021 "untrained projection" failure mode).
+        """
+        return self._run(x, adjacencies)
+
+    def export_view_weights(self, x: torch.Tensor,
+                            adjacencies: dict[str, torch.Tensor]
+                            ) -> dict[str, torch.Tensor] | None:
+        """``{channel: 1 +/- s}`` of the export gate (``None`` without the gate).
+
+        Inspection only: this re-runs the encoding, exactly like
+        :meth:`fusion_representations`, and is never part of the training graph.
+        """
+        if self.export_gate is None:
+            return None
+        if self.feedback is not None:
+            sources = self._fusion_sources(self._feedback_pass_sources(x))
+        else:
+            sources = self._fusion_sources(self._encode(x, adjacencies))
+        return self.export_gate.view_weights(sources)
 
     def _first_round(self, x: torch.Tensor):
         """The vector each channel head scores *before* the weight update.

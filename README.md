@@ -75,6 +75,13 @@ python -m cofi_gene.train --config configs/b6.yaml --seed 42   # B5 + One-Step F
 python -m cofi_gene.train --config configs/b7.yaml --seed 42   # B4 + One-Step Feedback
 # 产物：runs/<run_name>/{metrics.json, config.json, model.pt, audit.json}
 
+# 3b) 可选实现版本 selective_v3（两个开关默认关闭；见 docs/SELECTIVE_V3_IMPLEMENTATION_2026-12-08.md）
+#     默认值时与 source_specific_v2 逐位等价，b0–b7.yaml 的 resolved hash 不变
+python -m cofi_gene.train --config configs/b4_v3.yaml --seed 42   # 逐基因视图选择读头
+python -m cofi_gene.train --config configs/b5_v3.yaml --seed 42   # 4 候选跨图注意力
+python -m cofi_gene.train --config configs/b6_v3.yaml --seed 42   # bank + 反馈 + 读头
+python -m cofi_gene.train --config configs/b7_v3.yaml --seed 42   # gate + 反馈 + 读头
+
 # 4) M5.1 阶段化实验矩阵（Stage 0–5，支持 --dry-run / --resume）
 python scripts/run_experiments.py --stage 0 --dataset data/processed/synthetic_v1
 python scripts/run_experiments.py --stage 1 --dataset data/processed/synthetic_v1 \
@@ -115,6 +122,9 @@ python scripts/run_downstream_de.py ... --dry-run              # 只看计划
 python scripts/run_downstream_de.py ... --downstream-mode frequency_residual
 #   可选：固定折外频率先验 + 神经残差（默认 plain_mlp 不变）；残差最后一层零初始化，
 #   epoch 0 即频率基线，便于量化“冻结表示在强频率基线上额外提供了多少排序信息”
+#   再叠加检索先验：把 [p, n, n-p, supported] 做成残差头的输入列（训练行折外）
+python scripts/run_downstream_de.py ... --downstream-mode frequency_residual \
+    --residual-features neighbor
 python scripts/run_downstream_de.py --dataset data/processed/<name> --de K562=... \
     --target-source b0 --downstream-mode neighbor_frequency
 #   验证集专用、无可训练参数：用 dataset.X 检索相似训练目标，按其响应谱修正频率基线，

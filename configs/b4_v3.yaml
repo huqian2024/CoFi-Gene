@@ -1,0 +1,19 @@
+# selective_v3 on B4 (gate route): per-gene view selection on the export.
+#
+# Additive entry point: configs/b4.yaml stays the legacy/v2 configuration, and this
+# file only switches the 2026-12-08 extensions on (D-043) plus the budget knobs the
+# midterm audit asked for (D-044). Nothing here changes b4.yaml's resolved hash.
+#
+#   python -m cofi_gene.train --config configs/b4_v3.yaml --seed 42
+#
+# The export gate gets gradient from optim.export_loss_weight (BCE of the exported
+# vector on the *training* edges of both channels); at 0 it stays at the identity,
+# where the model is bit-identical to source_specific_v2.
+base: b4.yaml
+model:
+  implementation: selective_v3
+  export_gate: true
+optim:
+  lr_schedule: cosine
+  export_loss_weight: 0.1
+  record_budget: true

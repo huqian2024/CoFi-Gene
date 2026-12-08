@@ -78,6 +78,7 @@ __all__ = [
     "DOWNSTREAM_MODES",
     "DOWNSTREAM_RUN_MODES",
     "NEIGHBOR_MODE",
+    "NEIGHBOR_FEATURE_COLUMNS",
     "PRIOR_PROBABILITY_CLIP",
     "DownstreamRows",
     "FrequencyBaseline",
@@ -91,6 +92,7 @@ __all__ = [
     "load_de_rows",
     "load_de_rows_restricted",
     "logit_of_probability",
+    "neighbor_prior_features",
     "out_of_fold_logit_prior",
     "per_target_ap",
     "permute_target_assignment",
@@ -179,30 +181,49 @@ class DownstreamRows:
         return block
 
     def design_matrix(self, target_matrix, response_matrix, indices=None,
-                      chunk_size: int | None = None) -> np.ndarray:
-        """``[target_emb, response_emb, ref_mean, context_one_hot]`` for these rows.
+                      chunk_size: int | None = None,
+                      extra_features=None) -> np.ndarray:
+        """``[target_emb, response_emb, ref_mean, context_one_hot, extra]``.
 
         ``chunk_size`` builds the matrix in slices so a large table never needs the
-        whole block in memory at once.
+        whole block in memory at once. ``extra_features`` is an optional
+        ``[len(self), k]`` block appended **after** the canonical columns; it carries
+        per-row priors that are functions of the *row* rather than of the two frozen
+        embeddings (currently the neighbour-prior columns of
+        :func:`neighbor_prior_features`). It is ``None`` by default, which reproduces
+        the historical width exactly.
         """
         target_matrix = _as_matrix(target_matrix, len(self.gene_ids), "target")
         response_matrix = _as_matrix(response_matrix, len(self.gene_ids), "response")
         if target_matrix.shape[1] != response_matrix.shape[1]:
             raise ValueError("target and response embeddings must share a width, got "
                              f"{target_matrix.shape[1]} vs {response_matrix.shape[1]}")
+        extra = None
+        if extra_features is not None:
+            extra = np.asarray(extra_features, dtype=np.float32)
+            if extra.ndim != 2 or extra.shape[0] != len(self):
+                raise ValueError(f"extra_features must be [rows, k] with {len(self)} "
+                                 f"rows, got {extra.shape}")
+            if not np.all(np.isfinite(extra)):
+                raise ValueError("extra_features must be finite; a missing prior is "
+                                 "encoded as a 0 column plus a support flag, not NaN")
         selection = (np.arange(len(self)) if indices is None
                      else np.asarray(indices, dtype=np.int64))
-        width = 2 * target_matrix.shape[1] + 1 + len(self.contexts)
+        embedding = target_matrix.shape[1]
+        canonical = 2 * embedding + 1 + len(self.contexts)
+        extra_width = 0 if extra is None else extra.shape[1]
+        width = canonical + extra_width
         out = np.empty((selection.size, width), dtype=np.float32)
         step = int(chunk_size or selection.size or 1)
         for start in range(0, selection.size, step):
             rows = selection[start:start + step]
             block = out[start:start + step]
-            embedding = target_matrix.shape[1]
             block[:, :embedding] = target_matrix[self.target_index[rows]]
             block[:, embedding:2 * embedding] = response_matrix[self.response_index[rows]]
             block[:, 2 * embedding] = self.ref_mean[rows]
-            block[:, 2 * embedding + 1:] = self.context_one_hot(rows)
+            block[:, 2 * embedding + 1:canonical] = self.context_one_hot(rows)
+            if extra is not None:
+                block[:, canonical:] = extra[rows]
         return out
 
 
@@ -857,6 +878,118 @@ def score_neighbor_rows(reference: NeighborReference, val_rows: DownstreamRows, 
             # denominator == 0 returns ``p`` exactly: the numerator is 0 as well.
             n[vi] = p[vi] + (hit - denominator * p[vi]) / (float(tau) + denominator)
     return p, n, support
+#: Columns of :func:`neighbor_prior_features`, in order. ``supported`` is a 0/1 flag
+#: so a row with no measured neighbour is representable without a NaN in the MLP input.
+NEIGHBOR_FEATURE_COLUMNS = ("p", "n", "n_minus_p", "supported")
+
+
+def neighbor_prior_features(rows: DownstreamRows, masks: dict, features, *,
+                            k: int = DEFAULT_NEIGHBORS, tau: float = DEFAULT_TAU,
+                            smoothing: float = 2.0, n_folds: int = DEFAULT_FOLDS,
+                            fold_seed: int = DEFAULT_FOLD_SEED,
+                            batch_size: int = 8192) -> dict:
+    """Per-row neighbour-prior columns for the residual head (``--residual-features``).
+
+    The midterm results had two separate positives that were never combined: the
+    frequency prior plus a residual MLP (``+0.0067`` test per-target AP) and the
+    retrieval-augmented prior on validation (``+0.0324``), both built on the same
+    feature space. This function makes the retrieval signal an **input column** of the
+    residual MLP instead of a separate scorer: ``[p, n, n - p, supported]`` per row.
+
+    Leakage contract -- every row is scored by a bank that does **not** contain its own
+    target:
+
+    * validation and test rows use the full training bank
+      (``split_masks`` already guarantees disjoint target groups);
+    * training rows are scored **out-of-fold**: the training targets are split into
+      ``n_folds`` groups with the fixed ``fold_seed``, and each group is scored by a
+      bank built from the other folds. ``score_neighbor_rows`` refuses an overlapping
+      query target, so a self-retrieval cannot slip through silently.
+
+    Unmeasured cells abstain inside the scorer (``nan``), and a row with no supporting
+    neighbour keeps ``n = p`` with ``supported = 0``, so nothing is turned into a
+    spurious negative vote. The cost is ``n_folds + 1`` reference builds, each one a
+    ``[n_targets, n_genes]`` table per cell line.
+    """
+    train_mask = _checked_mask(rows, masks["train"], "train")
+    if not train_mask.any():
+        raise ValueError("neighbor_prior_features needs at least one training row")
+    folds = int(n_folds)
+    if folds < 2:
+        raise ValueError("n_folds must be >= 2 (a single fold would retrieve from the "
+                         "query target itself)")
+    if int(k) < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    if float(tau) <= 0.0:
+        raise ValueError(f"tau must be > 0, got {tau}")
+    out = np.zeros((len(rows), len(NEIGHBOR_FEATURE_COLUMNS)), dtype=np.float32)
+    filled = np.zeros(len(rows), dtype=bool)
+
+    def _write(mask, p, n, support) -> None:
+        block = out[mask]
+        block[:, 0] = p
+        block[:, 1] = n
+        block[:, 2] = n - p
+        block[:, 3] = (support > 0).astype(np.float32)
+        out[mask] = block
+        filled[mask] = True
+
+    reference = build_neighbor_reference(rows.subset(train_mask), features,
+                                         smoothing=float(smoothing))
+    for name in ("val", "test"):
+        if name not in masks:
+            continue
+        mask = _checked_mask(rows, masks[name], name)
+        if not mask.any():
+            continue
+        p, n, support = score_neighbor_rows(reference, rows.subset(mask), k=int(k),
+                                            tau=float(tau),
+                                            batch_size=int(batch_size))
+        _write(mask, p, n, support)
+    del reference                 # free the [n_targets, n_genes] tables before the folds
+
+    train_targets = np.unique(rows.target_index[train_mask])
+    if train_targets.size < folds:
+        raise ValueError(f"neighbor_prior_features needs at least {folds} training "
+                         f"targets, got {train_targets.size}")
+    rng = np.random.default_rng(int(fold_seed))
+    shuffled = train_targets[rng.permutation(train_targets.size)]
+    fold_stats = []
+    for fold in range(folds):
+        held = np.sort(shuffled[fold::folds])
+        fold_mask = train_mask & np.isin(rows.target_index, held)
+        rest = train_mask & ~fold_mask
+        if not fold_mask.any() or not rest.any():
+            fold_stats.append({"fold": fold, "n_targets": int(held.size), "rows": 0})
+            continue
+        fold_reference = build_neighbor_reference(rows.subset(rest), features,
+                                                  smoothing=float(smoothing))
+        p, n, support = score_neighbor_rows(fold_reference, rows.subset(fold_mask),
+                                            k=int(k), tau=float(tau),
+                                            batch_size=int(batch_size))
+        _write(fold_mask, p, n, support)
+        fold_stats.append({"fold": fold, "n_targets": int(held.size),
+                           "rows": int(fold_mask.sum())})
+        del fold_reference
+
+    if not filled.all():
+        raise RuntimeError(f"{int((~filled).sum())} rows were left unscored; every row "
+                           "must belong to exactly one of train/val/test")
+    return {
+        "features": out,
+        "columns": list(NEIGHBOR_FEATURE_COLUMNS),
+        "k": int(k),
+        "tau": float(tau),
+        "smoothing": float(smoothing),
+        "n_folds": folds,
+        "fold_seed": int(fold_seed),
+        "folds": fold_stats,
+        "rows": int(len(rows)),
+        "fraction_supported": float(out[:, 3].mean()) if len(rows) else None,
+        "mean_n_minus_p": float(out[:, 2].mean()) if len(rows) else None,
+    }
+
+
 # ----------------------------------------------------------------------- metrics
 def _target_name(rows: DownstreamRows, index: int) -> str:
     return str(rows.gene_ids[int(index)])
@@ -1063,13 +1196,15 @@ def _checked_mask(rows: DownstreamRows, mask, name: str):
 
 def score_rows(model, rows: DownstreamRows, mask, target_matrix, response_matrix,
                batch_size: int = 65536, device: str = "cpu",
-               prior_logit=None) -> np.ndarray:
+               prior_logit=None, extra_features=None) -> np.ndarray:
     """Logits for the selected rows (``no_grad``; upstream weights stay frozen).
 
     ``prior_logit`` is the per-row fixed offset required by the
     ``frequency_residual`` model; it is indexed by the same ``rows`` positions the
     design matrix uses, so a permuted-target control keeps each row's *real*
-    (cell line, response gene) prior.
+    (cell line, response gene) prior. ``extra_features`` is the optional per-row
+    block produced by :func:`neighbor_prior_features`; it must be the same array the
+    model was trained with, otherwise the input width would silently differ.
     """
     torch = _require_torch()
     prior = _checked_prior(prior_logit, rows)
@@ -1081,7 +1216,9 @@ def score_rows(model, rows: DownstreamRows, mask, target_matrix, response_matrix
     with torch.no_grad():
         for start in range(0, indices.size, int(batch_size)):
             block = indices[start:start + int(batch_size)]
-            features = rows.design_matrix(target_matrix, response_matrix, indices=block)
+            features = rows.design_matrix(target_matrix, response_matrix,
+                                          indices=block,
+                                          extra_features=extra_features)
             tensor = torch.as_tensor(features, dtype=torch.float32, device=device)
             prior_block = (None if prior is None else
                            torch.as_tensor(prior[block], dtype=torch.float32,
@@ -1095,7 +1232,8 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
               hidden=(128, 64), lr: float = 1e-3, epochs: int = 12, patience: int = 3,
               batch_size: int = 65536, dropout: float = 0.0, seed: int = 42,
               device: str = "cpu", verbose: bool = False,
-              downstream_mode: str = "plain_mlp", prior_logit=None) -> dict:
+              downstream_mode: str = "plain_mlp", prior_logit=None,
+              extra_features=None) -> dict:
     """Train the shared downstream MLP on frozen embeddings.
 
     Model selection uses the **validation macro per-target AP**, never the test
@@ -1111,6 +1249,11 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
     and kept unless a later epoch is strictly better (ties keep the earlier state).
     Without that, a first epoch that happens to be worse would force the model to
     abandon the baseline it started from.
+
+    ``extra_features`` (``[rows, k]``, optional) appends the per-row neighbour prior
+    of :func:`neighbor_prior_features` to the design matrix, i.e. the retrieval signal
+    becomes an input column of the residual instead of a separate scorer. It defaults
+    to ``None``, so every existing call keeps its exact feature width and arithmetic.
     """
     torch = _require_torch()
     import torch.nn.functional as F
@@ -1131,7 +1274,8 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
     val_mask = _checked_mask(rows, masks["val"], "val")
     if not train_mask.any():
         raise ValueError("no training rows: check the target split")
-    width = rows.design_matrix(target_matrix, response_matrix, indices=[0]).shape[1]
+    width = rows.design_matrix(target_matrix, response_matrix, indices=[0],
+                               extra_features=extra_features).shape[1]
     torch.manual_seed(int(seed))
     build = _build_residual_mlp if residual else _build_mlp
     model = build(width, hidden, dropout).to(torch.device(device))
@@ -1150,7 +1294,8 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
             return None
         return score_rows(model, rows, val_mask, target_matrix, response_matrix,
                           batch_size=batch, device=device,
-                          prior_logit=(prior if residual else None))
+                          prior_logit=(prior if residual else None),
+                          extra_features=extra_features)
 
     if residual and val_mask.any():
         # Epoch 0 is the frequency baseline itself (zero residual). It is scored
@@ -1169,7 +1314,9 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
         total_loss, seen = 0.0, 0
         for start in range(0, order.size, batch):
             block = order[start:start + batch]
-            features = rows.design_matrix(target_matrix, response_matrix, indices=block)
+            features = rows.design_matrix(target_matrix, response_matrix,
+                                          indices=block,
+                                          extra_features=extra_features)
             inputs = torch.as_tensor(features, dtype=torch.float32, device=device)
             labels = torch.as_tensor(rows.label[block].astype(np.float32), device=device)
             prior_block = (None if prior is None else
@@ -1206,6 +1353,8 @@ def train_mlp(rows: DownstreamRows, masks: dict, target_matrix, response_matrix,
         model.load_state_dict(best["state"])
     return {"model": model, "history": history, "best_epoch": best["epoch"],
             "val_macro_ap": best["val_macro_ap"], "feature_width": int(width),
+            "extra_feature_width": (0 if extra_features is None else
+                                    int(np.asarray(extra_features).shape[1])),
             "params": int(sum(parameter.numel() for parameter in model.parameters())),
             "downstream_mode": downstream_mode,
             "epoch0_val_macro_ap": epoch0_val_ap,

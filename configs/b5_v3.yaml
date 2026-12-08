@@ -1,0 +1,15 @@
+# selective_v3 on B5 (attention route): four candidates instead of two.
+#
+# `attention_residual: true` is mandatory here: configs/b5.yaml ships it as false for
+# the legacy revision, and both source-specific revisions need the own-view residual
+# the read-out is built on (cofi_gene.config refuses the combination otherwise).
+#
+#   python -m cofi_gene.train --config configs/b5_v3.yaml --seed 42
+base: b5.yaml
+model:
+  implementation: selective_v3
+  attention_residual: true
+  attention_candidates: bank
+optim:
+  lr_schedule: cosine
+  record_budget: true

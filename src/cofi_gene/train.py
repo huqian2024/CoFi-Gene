@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import sys
 from pathlib import Path
@@ -29,8 +30,9 @@ import numpy as np
 from .audit import audit_dataset, require_pass
 from .audit import summarise as audit_summarise
 from .audit import write_report as write_audit_report
-from .config import (MODEL_IMPLEMENTATIONS, dump_config, load_config,
-                      resolved_config_hash)
+from .config import (ATTENTION_CANDIDATE_MODES, LR_SCHEDULES, MODEL_IMPLEMENTATIONS,
+                     SELECTIVE_IMPLEMENTATION, dump_config, load_config,
+                     resolved_config_hash)
 from .dataset import CoFiDataset
 from .manifest import (git_commit, runtime_versions, sha256_file, utc_timestamp,
                         write_json_atomic)
@@ -39,7 +41,7 @@ from .perturbation import (EDGE_REMOVAL_MODES, apply_data_perturbations,
                            cross_view_permutation, permutation_fingerprint)
 from .protocols import VISIBILITY_PROTOCOLS
 
-__all__ = ["set_seed", "train_link_prediction", "evaluate_split", "main"]
+__all__ = ["set_seed", "train_link_prediction", "evaluate_split", "scheduled_lr", "main"]
 
 SPLITS = ("train", "val", "test")
 
@@ -121,6 +123,25 @@ def _mean_primary(metrics: dict, key: str = "average_precision") -> float:
     return float(np.mean(values))
 
 
+def scheduled_lr(base_lr: float, schedule: str, epoch: int, epochs: int) -> float:
+    """Learning rate for a 1-based ``epoch`` under ``schedule``.
+
+    ``none`` returns ``base_lr`` unchanged, which is what every historical run did
+    (the trainer only assigns it when the schedule is not ``none``, so the constant-lr
+    path keeps its exact arithmetic). ``cosine`` anneals to 0 at ``epochs``: a cell
+    that stops at the epoch cap is then a converged cell rather than an arbitrary
+    snapshot, which is what the midterm budget audit asked for (17 of 24 Stage 5
+    cells had their best epoch at the 200-epoch cap).
+    """
+    if schedule not in LR_SCHEDULES:
+        raise ValueError(f"lr schedule must be one of {LR_SCHEDULES}, got {schedule!r}")
+    if schedule == "none":
+        return float(base_lr)
+    span = max(1, int(epochs) - 1)
+    progress = min(1.0, max(0.0, (int(epoch) - 1) / span))
+    return float(base_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
 def _dataset_directory(config: dict) -> str | None:
     """Directory the run reads its arrays from, or ``None`` for in-memory callers.
 
@@ -199,6 +220,11 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
                         # B6/B7 only; absent keys keep the module defaults.
                         feedback_alpha=float(model_cfg.get("feedback_alpha", 0.1)),
                         feedback_margin=float(model_cfg.get("feedback_margin", 0.5)),
+                        # selective_v3 only (2026-12-08): both default off, and both
+                        # are refused for legacy/v2 rather than silently ignored.
+                        export_gate=bool(model_cfg.get("export_gate", False)),
+                        attention_candidates=str(model_cfg.get("attention_candidates",
+                                                               "two")),
                         implementation=implementation,
                         ).to(device_obj)
     if misalign:
@@ -241,6 +267,22 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
     eval_every = max(1, int(optim_cfg["eval_every"]))
     patience = int(optim_cfg["early_stop_patience"])
     grad_clip = float(optim_cfg["grad_clip"])
+    # 2026-12-08 budget knobs. ``none``/``0``/``False`` are the historical values,
+    # so a config without these keys trains and records exactly as before.
+    schedule = str(optim_cfg.get("lr_schedule", "none"))
+    if schedule not in LR_SCHEDULES:
+        raise ValueError(f"optim.lr_schedule must be one of {LR_SCHEDULES}, "
+                         f"got {schedule!r}")
+    base_lr = float(optim_cfg["lr"])
+    export_weight = float(optim_cfg.get("export_loss_weight", 0.0))
+    record_budget = bool(optim_cfg.get("record_budget", False))
+    if export_weight < 0.0:
+        raise ValueError("optim.export_loss_weight must be >= 0")
+    if export_weight > 0.0 and not bool(getattr(model, "has_export_gate", False)):
+        raise ValueError(
+            "optim.export_loss_weight scores the export vector against the training "
+            "edges, so it needs an export gate: set model.export_gate: true with "
+            f"model.implementation={SELECTIVE_IMPLEMENTATION!r}")
 
     history: list[dict] = []
     best = {"epoch": 0, "val_ap": float("-inf"), "state": None}
@@ -265,14 +307,25 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
                                                      "val"))
     else:
         for epoch in range(1, epochs + 1):
+            if schedule != "none":
+                current_lr = scheduled_lr(base_lr, schedule, epoch, epochs)
+                for group in optimizer.param_groups:
+                    group["lr"] = current_lr
             model.train()
             optimizer.zero_grad()
-            embeddings = model(x, adjacencies)
+            if export_weight > 0.0:
+                # One pass that also returns the export vector: same arithmetic as
+                # forward(), no second encoding and no second dropout draw.
+                embeddings, export = model.forward_with_export(x, adjacencies)
+            else:
+                embeddings, export = model(x, adjacencies), None
             loss_sum = 0.0
+            edges_by_channel = {}
             for channel in model.channels:
                 part = dataset.channel(channel)
                 positives = _edge_tensor(part.train, device_obj)
                 negatives = _edge_tensor(part.neg_train, device_obj)
+                edges_by_channel[channel] = (positives, negatives)
                 logits = torch.cat([
                     model.score_edges(embeddings[channel], positives, channel=channel),
                     model.score_edges(embeddings[channel], negatives, channel=channel)])
@@ -280,6 +333,23 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
                                     torch.zeros(negatives.shape[1], device=device_obj)])
                 loss_sum = loss_sum + F.binary_cross_entropy_with_logits(logits, labels)
             loss = loss_sum / len(model.channels)
+            if export is not None:
+                # Auxiliary term (selective_v3 + optim.export_loss_weight): the
+                # *exported* vector must also explain the observed training edges of
+                # every channel. This is the only gradient the zero-initialised
+                # view-selection gate receives, and it reads ``part.train`` /
+                # ``neg_train`` only -- never a validation or test edge.
+                aux_sum = 0.0
+                for channel, (positives, negatives) in edges_by_channel.items():
+                    export_logits = torch.cat([
+                        model.score_edges(export, positives, channel=channel),
+                        model.score_edges(export, negatives, channel=channel)])
+                    export_labels = torch.cat([
+                        torch.ones(positives.shape[1], device=device_obj),
+                        torch.zeros(negatives.shape[1], device=device_obj)])
+                    aux_sum = aux_sum + F.binary_cross_entropy_with_logits(
+                        export_logits, export_labels)
+                loss = loss + export_weight * (aux_sum / len(model.channels))
             loss.backward()
             if grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -287,6 +357,10 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
             optimizer_steps = epoch
 
             record = {"epoch": epoch, "train_loss": float(loss.detach())}
+            if schedule != "none":
+                # Only under an explicit schedule, so a constant-lr run keeps its
+                # historical history block byte for byte.
+                record["lr"] = float(optimizer.param_groups[0]["lr"])
             if epoch % eval_every == 0 or epoch == epochs:
                 val_metrics = evaluate_split(model, x, adjacencies, dataset, "val")
                 record["val"] = val_metrics
@@ -309,6 +383,23 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
     test_metrics = (evaluate_split(model, x, adjacencies, dataset, "test")
                     if evaluate_test else None)
     active_perturbation = bool(perturbation["changed"] or misalign)
+    # Budget audit block: only when the run opted in (``optim.record_budget``, a
+    # non-default ``lr_schedule`` or the export auxiliary loss). ``saturated`` is the
+    # flag the midterm report was missing: best epoch == the epoch cap means the
+    # budget, not the mechanism, may be the binding constraint.
+    budget_block = None
+    if record_budget or schedule != "none" or export_weight > 0.0:
+        budget_block = {
+            "lr_schedule": schedule,
+            "base_lr": base_lr,
+            "epochs": epochs,
+            "epochs_used": int(optimizer_steps),
+            "best_epoch": int(best["epoch"]),
+            "saturated": bool(optimizer_steps and best["epoch"] >= epochs),
+            "final_lr": (None if optimizer is None
+                         else float(optimizer.param_groups[0]["lr"])),
+            "export_loss_weight": float(export_weight),
+        }
 
     processed = dataset_dir
     npz_path = Path(processed) / "dataset.npz" if processed else None
@@ -334,6 +425,11 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
             # Which semantics produced this state_dict. ``legacy`` is recorded too:
             # a checkpoint is only reusable where the revision matches.
             "implementation": model.implementation,
+            # selective_v3 only, so v2/legacy metrics.json stay byte-identical.
+            **({"selective": {
+                "export_gate": bool(getattr(model, "has_export_gate", False)),
+                "attention_candidates": getattr(model, "attention_candidates", "two")}}
+               if model.implementation == SELECTIVE_IMPLEMENTATION else {}),
             **({"source_specific": True,
                 "source_readout": model.readout is not None,
                 **({"attention_residual": bool(model.fusion.residual)}
@@ -363,6 +459,9 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
         "best_val_mean_ap": best["val_ap"],
         # 0 for a parameter-free model: nothing was optimised (see ticket C).
         "optimizer_steps": optimizer_steps,
+        # Written only when the run opted in, so every historical metrics.json keeps
+        # its exact key set.
+        **({"budget": budget_block} if budget_block is not None else {}),
         "val": val_metrics,
         "test": test_metrics,
         "history": history,
@@ -399,6 +498,16 @@ def train_link_prediction(dataset: CoFiDataset, config: dict, device: str | None
             f"mask_other_view={perturbation['mask_other_view']}, "
             f"misalign_cross_view={misalign}); val/test positives and the negative "
             "sample are unchanged")
+    if budget_block is not None:
+        record["notes"].append(
+            "budget audit: "
+            f"lr_schedule={budget_block['lr_schedule']} "
+            f"epochs_used={budget_block['epochs_used']} "
+            f"best_epoch={budget_block['best_epoch']} "
+            f"saturated={budget_block['saturated']}"
+            + (f"; the training loss includes optim.export_loss_weight="
+               f"{budget_block['export_loss_weight']} on the exported vector "
+               "(selective_v3 export gate)" if export_weight > 0.0 else ""))
     # Publish order matters: every artifact the completion record names is written
     # first, and the record itself is written last through an atomic replace. A
     # crash therefore leaves either the "running" marker or a stale-but-consistent
@@ -453,9 +562,28 @@ def main(argv: list[str] | None = None) -> int:
                         help="M5.1: pre-flight dataset audit; 'strict' aborts on any FAIL")
     parser.add_argument("--model-implementation", choices=MODEL_IMPLEMENTATIONS,
                         default=None,
-                        help="model semantics: 'legacy' (default) or "
+                        help="model semantics: 'legacy' (default), "
                              "'source_specific_v2' (per-source B4-B7 read-out, "
-                             "B6/B7 fuse before the feedback update)")
+                             "B6/B7 fuse before the feedback update) or "
+                             "'selective_v3' (v2 + opt-in export_gate / "
+                             "attention_candidates)")
+    parser.add_argument("--export-gate", action="store_true",
+                        help="selective_v3: per-gene view selection on the exported "
+                             "vector (needs --model-implementation selective_v3)")
+    parser.add_argument("--attention-candidates", choices=ATTENTION_CANDIDATE_MODES,
+                        default=None,
+                        help="selective_v3: attention candidate set; 'two' (default) "
+                             "or 'bank' (own/cross/mean/diff, B5/B6 only)")
+    parser.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=None,
+                        help="optim.lr_schedule override: 'none' (constant, default) "
+                             "or 'cosine' (anneal to 0 over optim.epochs)")
+    parser.add_argument("--export-loss-weight", type=float, default=None,
+                        help="optim.export_loss_weight override: weight of the "
+                             "auxiliary BCE on the exported vector (needs "
+                             "--export-gate); 0 keeps the gate at the identity")
+    parser.add_argument("--record-budget", action="store_true",
+                        help="write the budget audit block (epochs_used / saturated / "
+                             "final_lr) into metrics.json")
     parser.add_argument("--audit-roundtrip", action="store_true",
                         help="M5.1: also verify save/load stability (slower on big data)")
     args = parser.parse_args(argv)
@@ -487,6 +615,16 @@ def main(argv: list[str] | None = None) -> int:
         overrides.setdefault("data", {})["drop_channels"] = list(args.drop_channels)
     if args.model_implementation is not None:
         overrides.setdefault("model", {})["implementation"] = args.model_implementation
+    if args.export_gate:
+        overrides.setdefault("model", {})["export_gate"] = True
+    if args.attention_candidates is not None:
+        overrides.setdefault("model", {})["attention_candidates"] = args.attention_candidates
+    if args.lr_schedule is not None:
+        overrides.setdefault("optim", {})["lr_schedule"] = args.lr_schedule
+    if args.export_loss_weight is not None:
+        overrides.setdefault("optim", {})["export_loss_weight"] = args.export_loss_weight
+    if args.record_budget:
+        overrides.setdefault("optim", {})["record_budget"] = True
 
     config = load_config(args.config, overrides)
     dataset = CoFiDataset.load(config["data"]["processed_dir"])

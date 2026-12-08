@@ -14,7 +14,9 @@ from pathlib import Path
 import yaml
 
 __all__ = ["DEFAULTS", "load_config", "validate_config", "dump_config", "resolved_config_hash",
-           "MODEL_IMPLEMENTATIONS", "SOURCE_SPECIFIC_IMPLEMENTATION"]
+           "MODEL_IMPLEMENTATIONS", "SOURCE_SPECIFIC_IMPLEMENTATION",
+           "SELECTIVE_IMPLEMENTATION", "SOURCE_IMPLEMENTATIONS",
+           "LR_SCHEDULES", "ATTENTION_CANDIDATE_MODES"]
 
 DEFAULTS: dict = {
     "model": {
@@ -59,11 +61,18 @@ _ALLOWED = {
               # rule: absent from DEFAULTS so B0-B5 hashes are untouched.
               "feedback_alpha", "feedback_margin",
               # Optional model-semantics key (Task A): ``legacy`` (default when
-              # absent) or ``source_specific_v2``. Absent from DEFAULTS so every
-              # recorded config hash of the legacy runs stays reproducible.
-              "implementation"},
+              # absent), ``source_specific_v2`` or ``selective_v3``. Absent from
+              # DEFAULTS so every recorded config hash of the legacy runs stays
+              # reproducible.
+              "implementation",
+              # Optional selective_v3 switches (2026-12-08). Refused unless
+              # ``implementation: selective_v3``; absent from DEFAULTS.
+              "export_gate", "attention_candidates"},
     "optim": {"lr", "weight_decay", "epochs", "negatives_ratio", "eval_every",
-              "early_stop_patience", "grad_clip"},
+              "early_stop_patience", "grad_clip",
+              # Optional budget knobs (2026-12-08). Absent from DEFAULTS, so the
+              # historical constant-lr runs keep their config hash and metrics.json.
+              "lr_schedule", "export_loss_weight", "record_budget"},
     "data": {"processed_dir", "weight_mode",
              # Optional Week 5 (M5) perturbation keys. Deliberately absent from
              # DEFAULTS so every B0-B7 config hash, run name and metrics.json
@@ -98,10 +107,28 @@ CROSS_VIEW_MODELS = ("b3", "b4", "b5", "b6", "b7")
 #: own representation and B6/B7 fuse *before* the feedback reweighting. The name is
 #: deliberately not the server branch name: this is a re-implementation, not the
 #: server artefact (see ``docs/STATUS.md``).
-MODEL_IMPLEMENTATIONS = ("legacy", "source_specific_v2")
+#:
+#: ``selective_v3`` (2026-12-08) is ``source_specific_v2`` plus two switches that are
+#: off by default -- ``model.export_gate`` (per-gene view selection on the export)
+#: and ``model.attention_candidates`` (``two`` | ``bank``). With both at their
+#: defaults it is bit-identical to v2, which is why it is an implementation revision
+#: and not a new model number: B0-B7 stays the deliverable (``AGENTS.md`` §5).
+MODEL_IMPLEMENTATIONS = ("legacy", "source_specific_v2", "selective_v3")
 SOURCE_SPECIFIC_IMPLEMENTATION = "source_specific_v2"
+SELECTIVE_IMPLEMENTATION = "selective_v3"
+#: Revisions that keep a per-channel read-out (i.e. ``self.source_specific``).
+SOURCE_IMPLEMENTATIONS = (SOURCE_SPECIFIC_IMPLEMENTATION, SELECTIVE_IMPLEMENTATION)
 #: Only the fused models have a per-source representation to read out.
 SOURCE_IMPLEMENTATION_MODELS = ("b4", "b5", "b6", "b7")
+
+#: Learning-rate schedules for the upstream loop. ``none`` is the historical
+#: constant learning rate; ``cosine`` anneals ``lr`` to 0 over ``optim.epochs`` so a
+#: cell that reaches the epoch cap is at least a converged cell. Kept out of
+#: ``DEFAULTS`` so every recorded run keeps its config hash.
+LR_SCHEDULES = ("none", "cosine")
+
+#: Candidate sets of :class:`cofi_gene.models.attention.CrossGraphAttention`.
+ATTENTION_CANDIDATE_MODES = ("two", "bank")
 
 
 #: M5.1 protocol names. Kept as literals here (like ``CROSS_VIEW_MODELS``) to keep
@@ -204,12 +231,43 @@ def validate_config(config: dict) -> None:
             raise ValueError(f"model.implementation={implementation!r} only applies to "
                              f"{SOURCE_IMPLEMENTATION_MODELS}, got model "
                              f"{model['name']!r}")
-        # The v2 attention route needs its own-view residual; switching it off would
+        # The v2/v3 attention route needs its own-view residual; switching it off would
         # silently drop the source-specific term the read-out is built on.
         if implementation != "legacy" and model.get("attention_residual") is False:
-            raise ValueError("model.implementation=source_specific_v2 requires "
+            raise ValueError(f"model.implementation={implementation!r} requires "
                              "model.attention_residual to stay on (drop the key or "
                              "set it to true)")
+
+    # Optional selective_v3 switches: validated only when present. An extension that
+    # cannot take effect is refused here instead of being silently ignored, which is
+    # the failure mode D-021 was written about.
+    implementation = model.get("implementation", "legacy")
+    selective = implementation == SELECTIVE_IMPLEMENTATION
+    if "export_gate" in model:
+        if not isinstance(model["export_gate"], bool):
+            raise ValueError("model.export_gate must be true or false")
+        if model["export_gate"]:
+            if not selective:
+                raise ValueError("model.export_gate requires "
+                                 f"model.implementation={SELECTIVE_IMPLEMENTATION!r}, "
+                                 f"got {implementation!r}")
+            if model["name"] not in SOURCE_IMPLEMENTATION_MODELS:
+                raise ValueError(f"model.export_gate applies to "
+                                 f"{SOURCE_IMPLEMENTATION_MODELS} (the models with a "
+                                 f"per-source read-out), got {model['name']!r}")
+    if "attention_candidates" in model:
+        candidates = model["attention_candidates"]
+        if candidates not in ATTENTION_CANDIDATE_MODES:
+            raise ValueError(f"model.attention_candidates must be one of "
+                             f"{ATTENTION_CANDIDATE_MODES}, got {candidates!r}")
+        if candidates != "two":
+            if not selective:
+                raise ValueError("model.attention_candidates requires "
+                                 f"model.implementation={SELECTIVE_IMPLEMENTATION!r}, "
+                                 f"got {implementation!r}")
+            if model["name"] not in ("b5", "b6"):
+                raise ValueError("model.attention_candidates only applies to the "
+                                 f"attention route (b5/b6), got {model['name']!r}")
     optim = config["optim"]
     if float(optim["lr"]) <= 0:
         raise ValueError("optim.lr must be > 0")
@@ -221,6 +279,23 @@ def validate_config(config: dict) -> None:
         raise ValueError("optim.negatives_ratio must be > 0")
     if float(optim["grad_clip"]) < 0:
         raise ValueError("optim.grad_clip must be >= 0")
+    # Optional budget knobs (2026-12-08): validated only when present, so every
+    # historical constant-lr config resolves and hashes exactly as before.
+    if "lr_schedule" in optim:
+        if optim["lr_schedule"] not in LR_SCHEDULES:
+            raise ValueError(f"optim.lr_schedule must be one of {LR_SCHEDULES}, "
+                             f"got {optim['lr_schedule']!r}")
+    if "export_loss_weight" in optim:
+        weight = float(optim["export_loss_weight"])
+        if weight < 0:
+            raise ValueError("optim.export_loss_weight must be >= 0")
+        if weight > 0 and not (model.get("export_gate")
+                               and implementation == SELECTIVE_IMPLEMENTATION):
+            raise ValueError("optim.export_loss_weight is the gradient of "
+                             "model.export_gate; set model.export_gate: true with "
+                             f"model.implementation={SELECTIVE_IMPLEMENTATION!r}")
+    if "record_budget" in optim and not isinstance(optim["record_budget"], bool):
+        raise ValueError("optim.record_budget must be true or false")
 
     if config["data"]["weight_mode"] not in ("none", "minmax"):
         raise ValueError("data.weight_mode must be 'none' or 'minmax'")
