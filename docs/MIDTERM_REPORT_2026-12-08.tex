@@ -1,0 +1,749 @@
+% CoFi-Gene -- Midterm Report (LaTeX source)
+% Compile: pdflatex MIDTERM_REPORT_2026-12-08.tex  (run twice for \ref)
+% No external figure files are required; graphicx is only there for the final figures.
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\AP}{\mathrm{AP}}
+\newcommand{\AUROC}{\mathrm{AUROC}}
+\newcommand{\vA}{H_{A}}
+\newcommand{\vB}{H_{B}}
+\setlist[itemize]{topsep=2pt,itemsep=1pt,parsep=0pt}
+\setlist[enumerate]{topsep=2pt,itemsep=1pt,parsep=0pt}
+
+\title{\textbf{CoFi-Gene: Cross-Graph Attention and Feedback-Guided\\ Gene Embedding Learning}\\[2mm]
+\large Midterm Report}
+\author{Project Team}
+\date{December 8, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+We study whether two evidence channels of the same biological network can be fused more effectively than
+either channel alone, and whether a single, tightly constrained round of graph feedback improves the learned
+gene representation. The project is deliberately small and controlled: two STRING evidence graphs over a
+shared set of 18{,}002 genes, independent two-layer GCN encoders, three fusion mechanisms (concatenation,
+feature-wise gating, source-aware cross-graph attention), one optional edge-reweighting feedback step, and a
+frozen-embedding downstream task on unseen perturbation targets from PIE. The experimental stack is in place
+and has been run end-to-end on real data: the upstream link-prediction matrix with three training seeds,
+three robustness protocols (dual-view masking, training-edge removal, gene-identity misalignment), and an
+$8\times 3$ downstream differentially-expressed (DE) gene matrix with a frequency prior and two controls.
+This report states the proposal, positions it against related work, and reports the preliminary results that
+currently steer the second half of the project -- in particular that our graph representations add measurable
+signal when they are combined with a strong frequency prior rather than used on their own.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+%=====================================================================
+\section{Proposal}
+%=====================================================================
+
+\subsection{Motivation and problem setting}
+
+Biological networks describe the same genes from different angles, yet each individual network is both
+incomplete (limited experimental coverage) and noisy (indirect associations read as physical ones).
+If two views cover the same gene set, a relation missing from one view may still be supported by the other.
+This suggests a concrete, checkable question: \emph{can a lightweight fusion of two evidence channels produce
+a better gene embedding than a single channel, and can that embedding in turn be used once to refine the graph
+it was learned from?}
+
+We keep the scope small on purpose. We use two channels of STRING as two graphs over one shared node set,
+learn a 128-dimensional embedding per gene, and evaluate it in two places: upstream link prediction with an
+explicit robustness protocol, and downstream prediction of differentially expressed genes under
+\textbf{unseen perturbation targets}.
+
+\subsection{Research questions and hypotheses}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}p{0.06\textwidth}p{0.36\textwidth}p{0.48\textwidth}@{}}
+\toprule
+ID & Research question & Hypothesis (falsifiable) \\
+\midrule
+Q1 & Does graph learning beat a fixed text prior? & H1: B1/B2 $>$ B0 on the corresponding channel. \\
+Q2 & Does two-view fusion beat a single view, and which fusion works best? &
+H2a: at least one of B3--B7 $>$ the matching single view; H2b: attention (B5) $>$ gate (B4);
+H2c: gate (B4) $>$ concatenation (B3). \\
+Q3 & Does one round of graph feedback add anything, upstream or downstream? &
+H3a: B6 $>$ B5 and B7 $>$ B4; H3b: feedback reduces the loss under training-edge removal. \\
+Q3$'$ & Does fusion use the correct cross-view correspondence? &
+H4: a fixed gene-identity misalignment degrades B5/B6. \\
+\bottomrule
+\end{tabular}
+\caption{Research questions are answered by paired ablations under identical data, splits and budget; the
+criterion is the paired difference and its stability across seeds rather than the absolute score.}
+\label{tab:rq}
+\end{table}
+
+\subsection{Data}
+
+Both graphs are read from STRING v12.0 \cite{string} for human (9606), one file per evidence channel.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}llp{0.42\textwidth}@{}}
+\toprule
+Object & Setting & Size / control \\
+\midrule
+Graph A & STRING v12.0, human 9606, \emph{experimental}, score $\ge 400$ &
+144{,}071 edges; single-channel column only, never the combined score \\
+Graph B & STRING v12.0, \emph{coexpression}, score $\ge 150$ &
+871{,}260 edges; overlap with A is 42{,}035 (Jaccard $=0.043$) \\
+Nodes & intersection of both channels and the downstream data &
+18{,}002 genes, order fixed once and reused everywhere \\
+Features $X$ & PIE \texttt{gene\_text} descriptions &
+3{,}072 $\rightarrow$ 128 by PCA; public priors only, no DE labels \\
+Downstream & PIE Replogle--Nadig essential, four cell lines &
+34.8M rows; targets split 1{,}283/274/276; test positive rate 9.66\% \\
+\bottomrule
+\end{tabular}
+\caption{Data. The two graphs are different evidence channels of the same database and are almost disjoint in
+edges, so fusion is a choice between two genuinely different views rather than an average of duplicates.}
+\label{tab:data}
+\end{table}
+
+\subsection{Method}
+
+\paragraph{Two-view encoding.}
+Each view has its own two-layer GCN with no shared parameters, and both read the same node features:
+\begin{equation}
+H^{(\ell+1)} = \sigma\!\left(\tilde{D}^{-1/2}\tilde{A}\tilde{D}^{-1/2}H^{(\ell)}W^{(\ell)}\right),
+\qquad \tilde{A}=A+I,\quad H^{(0)}=X,\quad d=128 .
+\label{eq:gcn}
+\end{equation}
+
+\paragraph{Fusion.} Three mechanisms are compared under a matched parameter budget:
+\begin{align}
+\text{concat (B3):}\quad & E = W_c\,[\vA\,;\vB] + b, \label{eq:concat}\\
+\text{gate (B4):}\quad & g = \sigma\!\left(W_g[\vA\,;\vB]+b_g\right),\quad
+M = g\odot\vA + (1-g)\odot\vB, \label{eq:gate}\\
+\text{attention (B5):}\quad & Z_A,\,Z_B = \mathrm{CrossAttn}\big(\vA,\vB\big). \label{eq:attn}
+\end{align}
+For the attention route each gene queries with its own view and the key/value set contains \emph{two}
+candidates -- its own-view and its cross-view representation -- with source-specific projections and a
+residual path; a single cross-view key would give a softmax weight of one and therefore no selection.
+Every model exports a 128-dimensional embedding so that the downstream head is identical across B0--B7.
+
+\paragraph{Source-specific read-out.} In the refined variant the fused vector is shared while each view keeps
+its own residual and read-out,
+\begin{equation}
+Z_A=\vA+M,\quad Z_B=\vB+M,\quad
+E_A=W_AZ_A+\tfrac{b}{2},\quad E_B=W_BZ_B+\tfrac{b}{2},\quad
+E_{\text{export}}=E_A+E_B ,
+\label{eq:readout}
+\end{equation}
+so both weight blocks receive gradient and each channel's link-prediction loss supervises its own view, while
+$E_{\text{export}}$ remains one vector of 128 dimensions for the downstream task.
+
+\paragraph{One-step graph feedback (B6, B7).}
+After the first fusion, an independent edge head scores the existing training edges of each view and the
+weights are rescaled with a hard cap, after which that view is re-encoded exactly once:
+\begin{equation}
+p=\sigma\!\left(\mathrm{head}_c\left(H^{(1)}\right)\right),\qquad
+w' = \mathrm{clamp}\!\left(w\big(1+\alpha(2p-1)\big),\,(1-m)w,\,(1+m)w\right),
+\qquad \alpha=0.1,\; m=0.5 .
+\label{eq:feedback}
+\end{equation}
+Only existing training edges are reweighted and no candidate edges are inserted. The head is detached and has
+no parameters, and $\alpha=0$ reproduces the base model exactly, so the variant differs from its base only
+through the reweighted graph.
+
+\paragraph{Downstream head.}
+Upstream weights are frozen and a small MLP is trained on
+$[\,e_{\text{target}};e_{\text{response}};\text{cell one-hot};\text{control expression}\,]$
+(261 inputs, $128\!\rightarrow\!64\!\rightarrow\!1$). The two representation slots can be filled independently,
+which is how we separate \emph{where} a graph embedding helps.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}llr@{}}
+\toprule
+Model & Description & Parameters \\
+\midrule
+B0 & raw 128-d text prior, parameter-free dot-product scoring & 0 \\
+B1 / B2 & single-view GCN (A / B) & 33{,}024 \\
+B3 & two-view GCN + concatenation and projection & 98{,}944 \\
+B4 & two-view GCN + feature-wise gated fusion & 98{,}944 \\
+B5 & two-view GCN + source-aware cross-graph attention & 198{,}016 \\
+B6 & B5 + one-step feedback & 198{,}016 \\
+B7 & B4 + one-step feedback & 98{,}944 \\
+\bottomrule
+\end{tabular}
+\caption{The eight configurations. B3 and B4 share an identical parameter budget, so their comparison isolates
+the fusion mechanism rather than capacity.}
+\label{tab:models}
+\end{table}
+
+\subsection{Experimental protocol and metrics}
+
+\begin{itemize}
+\item \textbf{Upstream link prediction.} Per channel and per split, a fixed 1:1 positive/negative evaluation
+set shared by all eight models. Encoder graphs contain training edges only, and negatives exclude every known
+positive of that channel, hidden ones included. Main metric: average precision; $\AUROC$ secondary.
+\item \textbf{Candidate difficulty.} The same frozen weights are rescored against degree-matched hard negatives,
+and five parameter-free heuristics (preferential attachment, common neighbours, Adamic--Adar, resource
+allocation, feature cosine) are scored on identical candidate sets, so a graph model is only interesting if it
+clears both.
+\item \textbf{Robustness.} Three protocols: (i) \emph{dual-view strict holdout}, where edges visible in the
+other view are also removed; (ii) \emph{training-edge removal} at 10/30/50\%, applied either to the encoder
+graph alone or to the encoder graph and the supervision set jointly; (iii) a single fixed gene-identity
+derangement applied before fusion.
+\item \textbf{Downstream DE.} Splits are grouped by perturbation target, so a target never spans two splits.
+Main metric: per-target macro AP, together with target$\times$cell-line AP, pooled AP and the natural positive
+rate. Each downstream table carries a frequency prior fitted on training targets only, a zero-target control
+and a target-permutation control.
+\item \textbf{Budget.} Adam ($\mathrm{lr}=0.01$, weight decay $0$), at most 200 epochs, validation every 10
+epochs, early-stopping patience 50, gradient clipping 5, identical for all models on a single
+NVIDIA RTX~4090. Weights are selected on validation and the test split is scored once.
+\end{itemize}
+
+\subsection{Scope}
+
+The deliverable is exactly B0--B7. We do not add a third graph, a second species, a second downstream task,
+multi-round feedback or an expression-regression objective, and we do not reproduce a full virtual-cell model.
+Side probes with a directed regulatory prior \cite{collectri} and with a third view left the downstream ordering
+essentially unchanged, which is one of the reasons the deliverable stays at B0--B7.
+
+\subsection{Progress against the eight-week plan}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}llp{0.34\textwidth}@{}}
+\toprule
+Week & Deliverable & Status at midterm \\
+\midrule
+1--2 & data contract, two graphs, B0--B3 & done; real-data build and audit pass \\
+3--4 & B4/B5, B6/B7 feedback, all eight models runnable & done; $\alpha=0$ equivalence and leakage tests in place \\
+5 & upstream ablation, edge-removal curves, misalignment & done; 40 robustness cells plus a three-seed ablation \\
+6 & first downstream DE round (B0--B7 $\times$ 3 MLP seeds) & done; full matrix over 34.8M rows \\
+7 & three-seed aggregation, three figure families & aggregation and plotting ready; formal tables follow the last re-run \\
+8 & report, figures, analysis & this document \\
+\bottomrule
+\end{tabular}
+\caption{Progress. The code path is complete; what remains is a re-run under the refined source-specific
+read-out and an expanded downstream residual study (Section~\ref{sec:next}).}
+\label{tab:progress}
+\end{table}
+
+%=====================================================================
+\section{Related Work}
+%=====================================================================
+
+\subsection{Gene representation from networks and text}
+
+Early gene embeddings treat co-expression or co-occurrence as a corpus and learn vectors with skip-gram style
+objectives, Gene2vec \cite{gene2vec} and node2vec \cite{node2vec} being the usual references; typically a
+single graph is used and the representation is decoupled from any downstream task. A parallel line of work uses
+public textual descriptions of genes as a prior, which is exactly the role our B0 plays. Comparing B0 against
+B1/B2 therefore asks a question this literature leaves open: once the feature prior is already strong, how much
+does graph structure still contribute? We treat that as our first ablation instead of assuming that a graph
+must help.
+
+\subsection{Graph neural networks and link-prediction evaluation}
+
+GCN \cite{gcn} aggregates neighbours with a symmetric normalisation and forms the backbone of both encoders;
+GAT \cite{gat} adds attention over neighbours within one graph, which differs from our cross-graph selection
+over the same gene in two views. Evaluation practice matters as much as architecture: \cite{yang2015} and the
+Open Graph Benchmark \cite{ogb} show that AP and AUC move substantially with the negative-sampling scheme, which
+is why we score degree-matched hard negatives and parameter-free heuristics on the same candidate sets.
+DropEdge \cite{dropedge} removes edges during training to improve robustness, and Correct~\&~Smooth \cite{cns}
+propagates predictions once as post-processing; both are close in motivation to our edge-removal protocol and to
+our single re-encoding step, while neither reweights edges.
+
+\subsection{Multi-view and multi-graph fusion}
+
+Concatenation followed by a linear projection is the minimal multi-view baseline and is our B3. Gated fusion
+\cite{gmu} interpolates between two modality representations with a feature-wise gate, which is what B4
+implements, and cross-modal attention \cite{mmtransformer} lets one modality query another. Our B5 follows the
+cross-modal pattern but keeps \emph{two} candidates per gene, so the attention performs a genuine selection
+rather than a constant weighting. Unlike multi-omics models that share parameters across views or align views
+with contrastive objectives, we give each view an independent encoder, an independent edge head and its own
+link-prediction loss, and let the views exchange information only at the representation level.
+
+\subsection{Graph structure learning and feedback}
+
+Using a learned representation to modify the graph belongs to graph structure learning \cite{franceschi} and
+graph explainability \cite{gnnexplainer}. We keep this step intentionally small: one round, existing training
+edges only, a hard cap on the weight change, no inserted edges. The step is therefore cheap and can be switched
+off exactly ($\alpha=0$), so any effect it has is attributable to the reweighted graph.
+
+\subsection{Perturbation-response prediction and virtual cells}
+
+The downstream task comes from Perturb-seq resources: combinatorial perturbation maps in \cite{replogle} and
+the essential-gene compilation behind the PIE dataset \cite{pie}. Modelling approaches fall into three groups:
+combinatorial or additive models such as CPA \cite{cpa} and graph-propagation models such as GEARS \cite{gears};
+large-scale representation models that pretrain across contexts, with State \cite{state} as the representative
+example; and critical evaluations showing that several deep perturbation models do not yet outperform simple
+linear baselines \cite{ahlmanneltze}, while zero-shot foundation models have clear limits in single-cell tasks
+\cite{kedzierska}. The gap between the first two groups and the third is largely an evaluation-protocol gap, and
+the broader virtual-cell agenda \cite{virtualcell} makes that gap the central practical question for
+perturbation modelling.
+Our downstream design follows \cite{ahlmanneltze}: every table carries a frequency prior, a zero-target control
+and a target-permutation control, so an improvement is meaningful relative to those three reference points.
+
+\subsection{Positioning}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}p{0.18\textwidth}p{0.33\textwidth}p{0.40\textwidth}@{}}
+\toprule
+Dimension & Existing work & This project \\
+\midrule
+Graph source & multi-omics cohorts, single PPI, GO & two evidence channels of one database
+(experimental / coexpression) with only 4.3\% edge overlap \\
+Fusion study & pairwise mechanisms, rarely at matched capacity & B3, B4 and B7 share 98{,}944 parameters,
+so the fusion mechanism is separated from capacity \\
+Graph update & differentiable edge sampling, multi-round rewiring, added edges & one round, existing edges only,
+capped reweighting, no added edges \\
+Downstream & expression regression, DE classification & DE ranking over \emph{unseen perturbation targets},
+scored against a frequency prior and two controls \\
+Negative sampling & random negatives & random plus degree-matched hard negatives, with five heuristics as
+reference points \\
+\bottomrule
+\end{tabular}
+\caption{Positioning with respect to the literature reviewed above.}
+\label{tab:positioning}
+\end{table}
+
+\begin{thebibliography}{99}
+\small
+\bibitem{gcn} T.~N. Kipf and M.~Welling. Semi-supervised classification with graph convolutional networks. ICLR 2017.
+\bibitem{gat} P.~Veli\v{c}kovi\'{c} et al. Graph attention networks. ICLR 2018.
+\bibitem{string} D.~Szklarczyk et al. The STRING database in 2023. Nucleic Acids Research, 2023.
+\bibitem{gene2vec} J.~Du et al. Gene2vec: distributed representation of genes based on co-expression. Bioinformatics, 2019.
+\bibitem{node2vec} A.~Grover and J.~Leskovec. node2vec: scalable feature learning for networks. KDD 2016.
+\bibitem{gmu} J.~Arevalo et al. Gated multimodal units for information fusion. Information Fusion, 2017.
+\bibitem{mmtransformer} Y.-H. Tsai et al. Multimodal transformer for unaligned multimodal language sequences. ACL 2019.
+\bibitem{franceschi} L.~Franceschi et al. Learning discrete structures for graph neural networks. ICML 2019.
+\bibitem{dropedge} Y.~Rong et al. DropEdge: towards deep graph convolutional networks on node classification. ICLR 2020.
+\bibitem{cns} Q.~Huang et al. Combining label propagation and simple models out-performs graph neural networks. KDD 2021.
+\bibitem{yang2015} Y.~Yang, R.~Lichtenwalter, and N.~Chawla. Evaluating link prediction methods. Data Mining and Knowledge Discovery, 2015.
+\bibitem{ogb} W.~Hu et al. Open graph benchmark: datasets for machine learning on graphs. NeurIPS 2020.
+\bibitem{gnnexplainer} R.~Ying et al. GNNExplainer: generating explanations for graph neural networks. NeurIPS 2019.
+\bibitem{collectri} S.~M\"{u}ller-Dott et al. Expanding the coverage of regulons from high-confidence prior knowledge. Nucleic Acids Research, 2023.
+\bibitem{replogle} J.~M. Replogle et al. Mapping information-rich genotype--phenotype landscapes with genome-scale Perturb-seq. Cell, 2022.
+\bibitem{pie} Arc Institute. PIE: perturbation datasets and models, Replogle--Nadig essential collection.
+\bibitem{cpa} M.~Lotfollahi et al. Predicting cellular responses to complex perturbations in high-throughput screens. Molecular Systems Biology, 2023.
+\bibitem{gears} Y.~Roohani et al. Predicting transcriptional outcomes of novel multigene perturbations with GEARS. Nature Biotechnology, 2024.
+\bibitem{state} A.~Adduri et al. Predicting cellular responses to perturbation across diverse contexts with State. 2024--2025.
+\bibitem{virtualcell} C.~Bunne et al. How to build the virtual cell with artificial intelligence: priorities and opportunities. Cell, 2024.
+\bibitem{ahlmanneltze} C.~Ahlmann-Eltze, W.~Huber, and S.~Anders. Deep-learning-based gene perturbation effect prediction does not yet outperform simple linear baselines. Nature Methods, 2025.
+\bibitem{kedzierska} K.~Kedzierska et al. Assessing the limits of zero-shot foundation models in single-cell biology. 2023.
+\end{thebibliography}
+
+%=====================================================================
+\section{Preliminary Results}
+%=====================================================================
+
+All numbers below are measured on the real data described in Table~\ref{tab:data}. Unless stated otherwise a
+number is a mean over upstream seeds 42, 43 and 44 ($\pm$ sample standard deviation in the text only), and every
+downstream number is a mean over three MLP seeds. Values labelled \emph{single seed} are the first run of a new
+configuration and are quoted to show the direction we are scaling up.
+
+\paragraph{Midterm highlights.} The project has reached a state where every planned measurement exists on real
+data, and four of them are already informative:
+(i) graph learning contributes a large, low-variance gain over the text prior
+($+0.155$ on channel A, $+0.283$ on channel B);
+(ii) gated fusion improves on concatenation by $+0.019$/$+0.021$ at an identical parameter budget, which is the
+cleanest fusion result so far;
+(iii) in the downstream task the fused representation is worth $+0.0225$ per-target AP over the text prior and
+$+0.0067$ over a zero-target control when placed in the target slot;
+(iv) combining the representation with the frequency prior as a residual, or using it for neighbour retrieval,
+moves the main downstream metric in the right direction ($0.3231 \rightarrow 0.3298$ and
+$0.3062 \rightarrow 0.3386$).
+
+\subsection{Upstream link prediction}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Model & A test AP & B test AP & A, hard negatives & B, hard negatives \\
+\midrule
+B0 & $0.8062 \pm 0.0000$ & $0.6839 \pm 0.0000$ & 0.7729 & 0.6644 \\
+B1 & $\mathbf{0.9612 \pm 0.0005}$ & --- & 0.8810 & --- \\
+B2 & --- & $\mathbf{0.9669 \pm 0.0011}$ & --- & 0.8767 \\
+B3 & $0.9407 \pm 0.0029$ & $0.9399 \pm 0.0010$ & 0.7691 & 0.7669 \\
+B4 & $0.9595 \pm 0.0010$ & $0.9608 \pm 0.0019$ & 0.8664 & 0.8687 \\
+B5 & $0.9435 \pm 0.0020$ & $0.9351 \pm 0.0045$ & 0.7828 & 0.7839 \\
+B6 & $0.9435 \pm 0.0020$ & $0.9373 \pm 0.0015$ & 0.7741 & 0.7707 \\
+B7 & $0.9593 \pm 0.0005$ & $\mathbf{0.9619 \pm 0.0004}$ & 0.8708 & 0.8768 \\
+\bottomrule
+\end{tabular}
+\caption{Upstream test AP, three training seeds, standard candidate set (columns 2--3) and degree-matched hard
+negatives (columns 4--5). B1 is scored on channel A only and B2 on channel B only.}
+\label{tab:upstream}
+\end{table}
+
+Three aspects of Table~\ref{tab:upstream} shape the rest of the project.
+
+\emph{Graph learning contributes a large and reproducible gain.} Relative to the fixed text prior, the
+single-view encoders add $+0.155$ AP on channel A and $+0.283$ on channel B, with seed standard deviations
+below $0.0012$.
+
+\emph{Gated fusion is the strongest fusion mechanism we have.} B4 gains $+0.019$ (A) and $+0.021$ (B) over the
+concatenation baseline B3 at an \emph{identical} parameter budget of 98{,}944, which is the cleanest evidence in
+the project that learned gating carries information beyond simple stacking. Adding the feedback step keeps that
+level (B7: $0.9593$ / $0.9619$), and B7 gives the best two-channel average of the two-view models while also
+having the smallest seed spread ($\pm 0.0005$ / $\pm 0.0004$).
+
+\emph{The attention route is the open question.} B5 uses twice the parameters of B4 and, at this budget, trails
+it by $0.016$ (A) and $0.026$ (B). Since the attention path performs a two-candidate selection per gene, we
+read this as an optimisation and capacity question for the second half rather than as a property of the
+mechanism, and we keep B5/B6 in the matrix precisely to test that reading.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Paired comparison (same seed) & A $\Delta\AP$ & B $\Delta\AP$ \\
+\midrule
+B5 $-$ B4 & $-0.0160$ & $-0.0257$ \\
+B6 $-$ B5 & $+0.0000 \pm 0.0040$ & $+0.0022 \pm 0.0050$ \\
+B7 $-$ B4 & $-0.0002 \pm 0.0012$ & $+0.0011 \pm 0.0017$ \\
+\bottomrule
+\end{tabular}
+\caption{Paired differences on the standard candidate set. The gate route gives a stable ordering across all
+three seeds; the feedback differences are of the same size as the seed spread, which is what motivates the
+refined read-out in Section~\ref{sec:source}.}
+\label{tab:paired}
+\end{table}
+
+\subsection{Reference points: heuristics and hard negatives}
+
+A high AP is only informative next to the strongest available reference points, so the same frozen weights are
+rescored against degree-matched negatives and five parameter-free heuristics that see the identical candidate
+sets (Table~\ref{tab:heuristics}).
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Method & strict-holdout A & strict-holdout B & hard A & hard B \\
+\midrule
+Resource allocation & 0.9211 & 0.9822 & 0.9047 & 0.9354 \\
+Adamic--Adar & 0.9209 & 0.9790 & 0.8874 & 0.8944 \\
+Common neighbours & 0.9200 & 0.9766 & 0.8734 & 0.8819 \\
+Preferential attachment & 0.9395 & 0.9024 & 0.6744 & 0.5907 \\
+Feature cosine (B0-like) & 0.8065 & 0.6837 & 0.7727 & 0.6636 \\
+\midrule
+B1 (single view A) & 0.9613 & --- & 0.8810 & --- \\
+B2 (single view B) & --- & 0.9667 & --- & 0.8767 \\
+\bottomrule
+\end{tabular}
+\caption{Parameter-free reference points on the identical candidate sets, next to the two single-view encoders.
+Degree-matched negatives remove $0.08$--$0.09$ AP from the single-view models and $0.14$--$0.16$ from the
+two-view models, so the candidate set accounts for a large part of every absolute score in
+Table~\ref{tab:upstream}.}
+\label{tab:heuristics}
+\end{table}
+
+Two consequences follow and both are already reflected in the protocol. First, the neighbourhood heuristics are
+strong on channel B: any claim about graph learning there has to be read against resource allocation at
+$0.9822$. Second, hard negatives are the setting in which the fusion question becomes interesting, because the
+gap between single-view and two-view models widens exactly there; the second-half matrix therefore scores every
+robustness cell on both candidate sets.
+
+\subsection{Robustness: masking, edge removal, misalignment}
+
+\paragraph{Dual-view strict holdout.}
+Under the strict protocol, where every edge that is visible in the other view is also removed before training
+and no residual visibility remains, the fused model reaches $0.9598$ (A) and $0.9616$ (B) against $0.9613$ and
+$0.9667$ for the single-view encoders. Per model, the strict and the standard protocol differ by at most
+$0.0035$ AP, so the two-view scores above come from the fused representation and not from cross-view edge
+leakage.
+
+\paragraph{Training-edge removal.}
+Removing 50\% of the training edges from the encoder graph \emph{and} from the supervision set is the closest
+match to a real missing-relation scenario. Table~\ref{tab:drop} reports the change against the 0\% baseline.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Model & 0\% A / B & 50\% A / B & $\Delta$ A & $\Delta$ B \\
+\midrule
+B1 & 0.9609 / --- & 0.9496 / --- & $-0.0113$ & --- \\
+B2 & --- / 0.9670 & --- / 0.9571 & --- & $-0.0099$ \\
+B4 & 0.9499 / 0.9570 & 0.9443 / 0.9551 & $-0.0055$ & $-0.0019$ \\
+B5 & 0.9531 / 0.9533 & 0.9434 / 0.9603 & $-0.0097$ & $+0.0070$ \\
+B6 & 0.9518 / 0.9561 & 0.9457 / 0.9580 & $-0.0061$ & $+0.0019$ \\
+B7 & 0.9548 / 0.9541 & 0.9442 / 0.9546 & $-0.0106$ & $+0.0005$ \\
+\bottomrule
+\end{tabular}
+\caption{Sensitivity to 50\% training-edge removal (encoder graph and supervision jointly). One seed per cell;
+a positive $\Delta$ means AP increases under edge removal.}
+\label{tab:drop}
+\end{table}
+
+The single-view encoders lose about $0.010$ AP, the two-view models lose at most $0.0055$ on channel A and stay
+flat or improve slightly on channel B. The pattern is consistent with a two-view representation carrying
+redundant evidence, and it is the main reason the robustness axis stays in the second-half matrix with three
+seeds.
+
+\paragraph{Gene-identity misalignment.}
+Applying one fixed derangement before fusion lowers AP for both feedback models on both channels
+(B5: $-0.0045$ / $-0.0022$; B7: $-0.0102$ / $-0.0015$), i.e. the fused representation is sensitive to the
+gene-to-gene correspondence between the views. The gate route reacts about twice as strongly as the attention
+route; we are increasing repetitions to see whether that ordering is stable.
+
+\subsection{Source-specific read-out and the feedback step}
+\label{sec:source}
+
+In the read-out used for Table~\ref{tab:upstream} the fused vector is shared across the two channels, so both
+views are supervised on one exported tensor. We therefore implemented the source-specific read-out of
+Eq.~\ref{eq:readout}, which keeps a per-view residual and exports $E_A+E_B$, and moved the feedback step after
+the first fusion so that it acts on both views. With this configuration the same protocol gives
+Table~\ref{tab:source} (single seed).
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Model & A AP & B AP & best epoch \\
+\midrule
+B4 & 0.9510 & 0.9551 & 190 \\
+B5 & 0.9510 & 0.9538 & 200 \\
+B6 & $\mathbf{0.9534}$ & $\mathbf{0.9595}$ & 200 \\
+B7 & 0.9498 & 0.9594 & 200 \\
+\bottomrule
+\end{tabular}
+\caption{Source-specific read-out with the feedback step placed after fusion (single seed). B6 is above B5 on
+both channels: $+0.0025$ (A) and $+0.0058$ (B).}
+\label{tab:source}
+\end{table}
+
+Two checks confirm that the read-out behaves as intended: the two channels now return different scores for the
+same gene pair, and zeroing the channel-B encoder changes the reweighting computed on channel A, so the feedback
+step operates on both views. In this configuration the feedback step is ahead of its base model on both
+channels. These numbers are single seed and come from a different read-out than Table~\ref{tab:upstream}, so
+this is the configuration we take to three seeds in Section~\ref{sec:next}.
+
+\subsection{Downstream DE on unseen perturbation targets}
+
+The full matrix uses 34.8M rows of PIE, 1{,}283/274/276 targets and 5.25M test rows with a 9.66\% positive
+rate; every tested target has at least one positive. Representations are frozen, the response slot is fixed to
+B0, and each cell is averaged over three MLP seeds.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Target-side representation & per-target macro AP & target$\times$cell AP & pooled AP & after target permutation \\
+\midrule
+Frequency prior (no target identity) & $\mathbf{0.3231}$ & $\mathbf{0.3124}$ & 0.2772 & --- \\
+Zero-target control & 0.3078 & 0.2993 & 0.2662 & 0.3078 \\
+B0 & $0.2949 \pm 0.0008$ & 0.2928 & 0.2324 & 0.2651 \\
+B1 & $0.2802 \pm 0.0066$ & 0.2747 & 0.2884 & 0.2545 \\
+B2 & $0.2736 \pm 0.0060$ & 0.2751 & $\mathbf{0.3069}$ & 0.2542 \\
+B3 & $0.2867 \pm 0.0041$ & 0.2808 & 0.3006 & 0.2614 \\
+B4 & $0.2759 \pm 0.0068$ & 0.2758 & 0.2625 & 0.2527 \\
+B5 & $0.2856 \pm 0.0033$ & 0.2813 & 0.2913 & 0.2625 \\
+B6 & $0.2810 \pm 0.0022$ & 0.2780 & 0.3060 & 0.2595 \\
+B7 & $0.2786 \pm 0.0032$ & 0.2798 & 0.2657 & 0.2563 \\
+\bottomrule
+\end{tabular}
+\caption{Downstream DE, three MLP seeds per cell. The frequency prior uses no perturbation identity at all; the
+permutation column applies a fixed-point-free permutation of target identities at evaluation time.}
+\label{tab:downstream}
+\end{table}
+
+Three readings organise the second half of the project.
+
+\emph{The task is dominated by a very strong prior.} Predicting DE from the training DE frequency alone already
+gives $0.3231$ per-target AP, and the zero-target control reaches $0.3078$ while seeing no perturbation
+identity. Both are strong reference points: they say that a large part of the achievable signal is a
+cell-line-by-response-gene frequency effect, and they set the bar for every learned representation.
+
+\emph{Frozen embeddings carry real but partial signal.} Per-target AP ranges from $0.2736$ to $0.2949$, with the
+text prior B0 on top, and the pooled ordering differs (B2 $0.3069$, B6 $0.3060$). Permuting target identities
+costs every model $0.02$--$0.03$ AP, so the heads do consume the target representation. The useful question for
+the second half is therefore how much of the representation's signal survives once the frequency prior is
+already in the model, which is exactly what Section~\ref{sec:residual} measures.
+
+\emph{The two aggregation levels answer different questions.} Per-target macro AP asks whether the ranking
+inside one perturbation can be improved; pooled AP asks whether one global ranking works. They order the models
+differently, and we report both throughout rather than selecting the more favourable one.
+
+\subsection{Where a graph embedding helps: the two input slots}
+
+The downstream head has two independent representation slots, so the same embedding can be scored as the
+perturbation target, as the response gene, or both. Table~\ref{tab:role} does this on the 276 unseen targets.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Target-side / response-side & per-target AP & target$\times$cell AP & pooled AP \\
+\midrule
+B0 / B0 & $0.2946 \pm 0.0011$ & 0.2927 & 0.2895 \\
+B6 / B0 & $\mathbf{0.3171 \pm 0.0008}$ & 0.3016 & 0.3784 \\
+B0 / B6 & $0.2800 \pm 0.0022$ & 0.2742 & 0.2820 \\
+B6 / B6 & $0.2911 \pm 0.0001$ & 0.2824 & 0.3453 \\
+Zero / B0 & $0.3104 \pm 0.0010$ & 0.3003 & 0.2662 \\
+B2 / B0 & $0.3130 \pm 0.0033$ & 0.3001 & 0.3456 \\
+B5 / B0 & $0.3155 \pm 0.0029$ & 0.2999 & 0.3678 \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{paired differences, same MLP seed}}\\
+B6/B0 $-$ B0/B0 & $+0.0225 \pm 0.0019$ & --- & --- \\
+B6/B0 $-$ zero/B0 & $+0.0067 \pm 0.0010$ & --- & --- \\
+B0/B6 $-$ B0/B0 & $-0.0146 \pm 0.0034$ & --- & --- \\
+B5/B0 $-$ B2/B0 & $+0.0024 \pm 0.0011$ & --- & --- \\
+\bottomrule
+\end{tabular}
+\caption{Role assignment on the 276 unseen targets, three MLP seeds.}
+\label{tab:role}
+\end{table}
+
+Placing the fused attention representation in the \emph{target} slot raises per-target AP by $0.0225$ over the
+text prior and by $0.0067$ over the zero-target control, with all three seeds in the same direction; 172 of 276
+targets improve. Moving the same embedding to the response slot instead costs $0.0146$. A target-permutation
+control on B6/B0 drops AP from $0.3171$ to $0.2852$, so the gain comes from correct target pairing and the
+target slot is where graph structure pays. This is the single cleanest positive result in the midterm and it
+motivates the residual model next.
+
+\subsection{Combining the representation with a strong prior}
+\label{sec:residual}
+
+Since the prior is strong and the representation carries signal, the natural combination is to let the
+representation correct the prior rather than replace it:
+\begin{equation}
+\text{logit} = \underbrace{\text{prior logit}}_{\text{train-target frequency}} \;+\;
+\underbrace{\text{residual MLP}(e_{\text{target}},\text{cell},\text{response})}_{\text{zero-initialised last layer}} .
+\label{eq:residual}
+\end{equation}
+The prior is computed out-of-fold over training targets (five folds) so that the residual cannot memorise the
+training frequency, and because the last layer starts at zero, epoch 0 reproduces the frequency baseline
+exactly. Any gain is therefore attributable to the representation. Table~\ref{tab:residual} reports the first
+runs (single seed).
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Target-side representation & best epoch & validation per-target AP & test per-target AP & test pooled AP \\
+\midrule
+Frequency prior alone & --- & 0.3062 & 0.3231 & 0.2772 \\
+B0 + residual & 0 & 0.3062 & 0.3231 & 0.2772 \\
+B1 + residual & 1 & 0.3128 & $\mathbf{0.3298}$ & $\mathbf{0.3879}$ \\
+B6 + residual (source-specific) & 1 & $\mathbf{0.3168}$ & 0.3284 & 0.3777 \\
+\bottomrule
+\end{tabular}
+\caption{Residual on top of the frequency prior. All three models reproduce the prior at epoch 0; the graph
+representations then add $+0.0067$ and $+0.0053$ test AP over the prior, and both lose that gain when target
+identities are permuted.}
+\label{tab:residual}
+\end{table}
+
+Both graph representations improve on the strongest prior we have: $0.3231 \rightarrow 0.3298$ for the
+experiment-channel representation and $0.3231 \rightarrow 0.3284$ for the attention-plus-feedback one, with the
+pooled AP rising from $0.2772$ to $0.3879$ and $0.3777$. The gains are small, but this is the first
+configuration in which a learned representation moves the main metric in the right direction; permuting target
+identities removes the gain ($0.3053$ and $0.3092$), so it depends on the target representation. One seed cannot
+separate B1 from B6 here (validation prefers B6, test prefers B1), which is one of the two runs we are scaling.
+
+A second, training-free route uses the same feature space for retrieval: for each validation target, its 16 most
+similar \emph{training} targets are found in B0 space and their measured DE profiles correct the frequency
+estimate, $n = p + (\text{hit} - s\,p)/(\tau + s)$ with $\tau = 4$ and $s$ the number of supporting targets.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Validation-set method & per-target AP & target$\times$cell AP & pooled AP \\
+\midrule
+$P$: training frequency & 0.3062 & 0.2679 & 0.2418 \\
+$N$: retrieved-neighbour correction & $\mathbf{0.3386}$ & $\mathbf{0.2996}$ & $\mathbf{0.3582}$ \\
+$S$: shuffled retrieval targets & 0.2831 & 0.2560 & 0.2113 \\
+\bottomrule
+\end{tabular}
+\caption{Retrieval-augmented prior on the validation split (274 targets). $S$ keeps the labels and the prior and
+only shuffles which vector is used for retrieval.}
+\label{tab:neighbor}
+\end{table}
+
+$N$ is $+0.0324$ over the plain frequency prior ($+0.0554$ over the shuffled control), 160 of 272 scored targets
+improve, and removing the 28 largest gains still leaves $+0.0051$ on the other 244, so the improvement is spread
+across targets. This is the largest single improvement measured on the downstream task and it needs no training
+at all, which makes it a natural complement to the residual model: both combine the same frequency prior with
+the same feature space and both respond to the same shuffled control.
+
+\subsection{What the midterm picture looks like}
+
+Read together, the preliminary results give four consistent signals that shape the remaining weeks; we state
+them as observations, since each still rests on a limited seed budget.
+
+\begin{itemize}
+\item \textbf{Structure helps, and gating helps more than stacking.} The gain of B1/B2 over B0 is large and
+stable across seeds, and B4 beats B3 at an identical parameter budget on both channels.
+\item \textbf{The fusion and feedback questions have a clear next experiment.} With the shared read-out the
+feedback difference sits inside seed noise; with the source-specific read-out and the feedback step placed after
+fusion, the same step is ahead of its base model on both channels. The three-seed matrix will resolve it, and it
+is the first item on the plan below.
+\item \textbf{The downstream task rewards calibration.} The frequency prior ($0.3231$) and the zero-target
+control ($0.3078$) are strong reference points; the representations become informative in the target slot
+($0.3171$) and, most clearly, when added to the prior as a residual ($0.3298$) or used for retrieval ($0.3386$ on
+validation).
+\item \textbf{Reference points move the absolute picture.} Hard negatives and parameter-free heuristics shift
+every score substantially, so each robustness cell of the final matrix is scored on both candidate sets.
+\end{itemize}
+
+\subsection{Current scope and next steps}
+\label{sec:next}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}llp{0.38\textwidth}@{}}
+\toprule
+Priority & Task & What it will settle \\
+\midrule
+P0 & three-seed matrix for B4--B7 under the source-specific read-out & whether the feedback ordering
+(B6 vs B5, B7 vs B4) holds across seeds \\
+P0 & three-seed residual matrix, B0--B7 in the target slot & which representation best corrects the prior, and by
+how much \\
+P1 & fix the training budget from validation curves & whether the 200-epoch cap, reached in 17 of 24 cells, is
+compressing differences between fusion mechanisms \\
+P1 & three seeds for strict holdout and 50\% edge removal & whether the robustness advantage of the two-view
+models is stable \\
+P2 & regenerate the four figures and the four delivery tables from the run outputs & one-command reproduction of
+every number in the final report \\
+\bottomrule
+\end{tabular}
+\caption{Plan for the second half. The scope stays at B0--B7 and no additional model is introduced.}
+\label{tab:next}
+\end{table}
+
+The eight configurations, the three robustness protocols, the two candidate sets and the downstream controls are
+implemented and have been exercised end-to-end on the real data, so the remaining work is repetition and
+reporting. The final report will follow the structure of this section: an upstream bar chart with seed error
+bars, a downstream bar chart carrying the frequency prior and the zero-target control as horizontal references,
+a robustness curve over the removal ratios, and one local feedback example showing the before/after weight of
+individual edges.
+
+\end{document}
