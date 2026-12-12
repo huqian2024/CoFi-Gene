@@ -812,7 +812,8 @@ def _top_neighbors(similarity, k: int):
 
 def score_neighbor_rows(reference: NeighborReference, val_rows: DownstreamRows, *,
                         query_target_index=None, k: int = DEFAULT_NEIGHBORS,
-                        tau: float = DEFAULT_TAU, batch_size: int = 8192):
+                        tau: float = DEFAULT_TAU, batch_size: int = 8192,
+                        allow_overlap: bool = False):
     """``(p, n, support)`` for the evaluation rows, in ``val_rows`` order.
 
     ``p`` is :meth:`FrequencyBaseline.score` on these rows, ``n`` adds the neighbours'
@@ -821,6 +822,12 @@ def score_neighbor_rows(reference: NeighborReference, val_rows: DownstreamRows, 
     changes **only** which target vector is used for retrieval (that is how the
     shuffled-target control ``S`` is built); the evaluated target ids, responses, cell
     lines and row order always come from ``val_rows``.
+
+    ``allow_overlap=False`` (default) refuses a query target that is also present in the
+    reference bank, because that row would retrieve itself. The **shuffled** control is
+    the one legitimate exception: its query targets are a fixed-point-free permutation,
+    so a deranged target may coincide with *another* bank member, which is exactly the
+    information we want to destroy. Pass ``allow_overlap=True`` only for that control.
 
     Neighbours are retrieved once per ``(query target, cell line)`` -- never per
     response -- and rows are processed in batches, so the temporary neighbour array is
@@ -854,10 +861,11 @@ def score_neighbor_rows(reference: NeighborReference, val_rows: DownstreamRows, 
             continue                       # no bank here: the prediction stays exactly P
         query_targets = np.unique(query[row_index])
         overlap = np.intersect1d(query_targets, context_targets)
-        if overlap.size:
+        if overlap.size and not allow_overlap:
             raise ValueError(
                 "training and validation targets overlap in the reference bank "
-                f"({overlap[:5].tolist()}); refusing to score a self-retrieving target")
+                f"({overlap[:5].tolist()}); refusing to score a self-retrieving target "
+                "(pass allow_overlap=True only for the shuffled-target control)")
         similarity = (reference.feature_norm[query_targets]
                       @ reference.feature_norm[context_targets].T)
         order, weight = _top_neighbors(similarity, k)
@@ -887,7 +895,7 @@ def neighbor_prior_features(rows: DownstreamRows, masks: dict, features, *,
                             k: int = DEFAULT_NEIGHBORS, tau: float = DEFAULT_TAU,
                             smoothing: float = 2.0, n_folds: int = DEFAULT_FOLDS,
                             fold_seed: int = DEFAULT_FOLD_SEED,
-                            batch_size: int = 8192) -> dict:
+                            batch_size: int = 8192, query_target_index=None) -> dict:
     """Per-row neighbour-prior columns for the residual head (``--residual-features``).
 
     The midterm results had two separate positives that were never combined: the
@@ -910,7 +918,23 @@ def neighbor_prior_features(rows: DownstreamRows, masks: dict, features, *,
     neighbour keeps ``n = p`` with ``supported = 0``, so nothing is turned into a
     spurious negative vote. The cost is ``n_folds + 1`` reference builds, each one a
     ``[n_targets, n_genes]`` table per cell line.
+
+    ``query_target_index`` is the **shuffled-target control**: a per-row array of query
+    target ids (normally ``permute_target_assignment(rows, all_rows, seed)``). Labels,
+    rows and banks stay exactly as they are; only the vector used to *retrieve* is
+    replaced, so the columns answer "how much of this signal is the correct target
+    pairing?". Because a deranged target may coincide with another bank member, the
+    scorer runs with ``allow_overlap=True`` in that mode -- a fixed-point-free
+    permutation still guarantees no row retrieves its own target.
     """
+    query = None
+    if query_target_index is not None:
+        query = np.asarray(query_target_index, dtype=np.int64).reshape(-1)
+        if query.size != len(rows):
+            raise ValueError(f"query_target_index must have {len(rows)} entries, "
+                             f"got {query.size}")
+        if int(query.min()) < 0 or int(query.max()) >= len(rows.gene_ids):
+            raise ValueError("query_target_index points outside the gene order")
     train_mask = _checked_mask(rows, masks["train"], "train")
     if not train_mask.any():
         raise ValueError("neighbor_prior_features needs at least one training row")
@@ -942,9 +966,11 @@ def neighbor_prior_features(rows: DownstreamRows, masks: dict, features, *,
         mask = _checked_mask(rows, masks[name], name)
         if not mask.any():
             continue
-        p, n, support = score_neighbor_rows(reference, rows.subset(mask), k=int(k),
-                                            tau=float(tau),
-                                            batch_size=int(batch_size))
+        p, n, support = score_neighbor_rows(
+            reference, rows.subset(mask), k=int(k), tau=float(tau),
+            batch_size=int(batch_size),
+            query_target_index=(None if query is None else query[mask]),
+            allow_overlap=(query is not None))
         _write(mask, p, n, support)
     del reference                 # free the [n_targets, n_genes] tables before the folds
 
@@ -964,9 +990,11 @@ def neighbor_prior_features(rows: DownstreamRows, masks: dict, features, *,
             continue
         fold_reference = build_neighbor_reference(rows.subset(rest), features,
                                                   smoothing=float(smoothing))
-        p, n, support = score_neighbor_rows(fold_reference, rows.subset(fold_mask),
-                                            k=int(k), tau=float(tau),
-                                            batch_size=int(batch_size))
+        p, n, support = score_neighbor_rows(
+            fold_reference, rows.subset(fold_mask), k=int(k), tau=float(tau),
+            batch_size=int(batch_size),
+            query_target_index=(None if query is None else query[fold_mask]),
+            allow_overlap=(query is not None))
         _write(fold_mask, p, n, support)
         fold_stats.append({"fold": fold, "n_targets": int(held.size),
                            "rows": int(fold_mask.sum())})
@@ -985,6 +1013,7 @@ def neighbor_prior_features(rows: DownstreamRows, masks: dict, features, *,
         "fold_seed": int(fold_seed),
         "folds": fold_stats,
         "rows": int(len(rows)),
+        "query": ("swapped" if query is not None else "target"),
         "fraction_supported": float(out[:, 3].mean()) if len(rows) else None,
         "mean_n_minus_p": float(out[:, 2].mean()) if len(rows) else None,
     }

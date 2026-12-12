@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:  # allow running without installation
     sys.path.insert(0, str(ROOT / "src"))
 
-from cofi_gene.config import (MODEL_IMPLEMENTATIONS,  # noqa: E402
+from cofi_gene.config import (LR_SCHEDULES, MODEL_IMPLEMENTATIONS,  # noqa: E402
                               SOURCE_IMPLEMENTATION_MODELS)
 from cofi_gene.perturbation import EDGE_REMOVAL_MODES  # noqa: E402
 from cofi_gene.protocols import VISIBILITY_PROTOCOLS  # noqa: E402
@@ -497,8 +497,15 @@ def _train_cell(cell: dict, args, dataset, out_dir: Path, dataset_dir: str) -> N
     if implementation != "legacy":
         # Only the opt-in revision is written; legacy configs stay byte-identical.
         overrides["model"] = {"implementation": implementation}
+    optim_override: dict = {}
     if args.epochs is not None:
-        overrides["optim"] = {"epochs": int(args.epochs)}
+        optim_override["epochs"] = int(args.epochs)
+    if getattr(args, "lr_schedule", None) is not None:
+        optim_override["lr_schedule"] = args.lr_schedule
+    if getattr(args, "record_budget", False):
+        optim_override["record_budget"] = True
+    if optim_override:
+        overrides["optim"] = optim_override
     config = load_config(Path(args.config_dir) / f"{cell['model']}.yaml", overrides)
     train_link_prediction(dataset, config, device=args.device, out_dir=out_dir,
                           audit_mode=args.audit)
@@ -552,10 +559,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--audit", choices=("strict", "warn", "off"), default="strict")
     parser.add_argument("--model-implementation", choices=MODEL_IMPLEMENTATIONS,
                         default="legacy",
-                        help="model semantics for the cells: 'legacy' (default) or "
-                             "'source_specific_v2' (B4-B7 per-source read-out, B6/B7 "
-                             "fuse before the feedback update; adds a 'v2' run-name "
-                             "suffix)")
+                        help="model semantics for the cells: 'legacy' (default), "
+                             "'source_specific_v2' (B4-B7 per-source read-out) or "
+                             "'selective_v3' (adds a 'v2'/'v3' run-name suffix)")
+    parser.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=None,
+                        help="optim.lr_schedule override ('none' | 'cosine'), so the "
+                             "final matrix shares one budget across models")
+    parser.add_argument("--record-budget", action="store_true",
+                        help="write the budget audit block (saturated / epochs_used) "
+                             "into every metrics.json of the stage")
     parser.add_argument("--resume", action="store_true",
                         help="skip cells whose metrics.json is complete")
     parser.add_argument("--fail-fast", action="store_true",
@@ -590,11 +602,19 @@ def main(argv: list[str] | None = None) -> int:
                 "ratios": sorted({cell["ratio"] for cell in cells}),
                 "seeds": sorted({cell["seed"] for cell in cells}),
                 "model_implementation": args.model_implementation,
-                "split": args.split}
+                "split": args.split,
+                "lr_schedule": args.lr_schedule,
+                "record_budget": bool(args.record_budget)}
     failures: list[dict] = []
     expectation = {"dataset_dir": dataset_dir, "split": args.split,
                    "audit_mode": args.audit,
                    "implementation": args.model_implementation}
+    # Only opt-in budget settings enter the resume identity, so a directory recorded
+    # with the historical constant-lr budget stays resumable.
+    if args.lr_schedule is not None:
+        expectation["lr_schedule"] = args.lr_schedule
+    if args.record_budget:
+        expectation["record_budget"] = True
     for index, cell in enumerate(cells, 1):
         run_dir = out_dir / cell["run_name"]
         if args.resume:

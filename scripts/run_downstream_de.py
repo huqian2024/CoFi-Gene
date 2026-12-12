@@ -108,11 +108,19 @@ def _dataset_digest(directory) -> str | None:
 
 
 def _mode_suffix(args) -> str:
-    """Run-name suffix so a residual run never looks like a plain-MLP run."""
+    """Run-name suffix so a residual run never looks like a plain-MLP run.
+
+    The neighbour columns are part of the cell's identity (they change the input
+    width and the information available), and the shuffled-query control must never
+    share a directory with the real feature block, so both appear in the name.
+    """
     mode = args.downstream_mode
-    if mode == "plain_mlp":
-        return ""
-    return f"_{_MODE_ABBR[mode]}"
+    suffix = "" if mode == "plain_mlp" else f"_{_MODE_ABBR[mode]}"
+    if getattr(args, "residual_features", "none") != "none":
+        suffix += "_nbr"
+        if getattr(args, "residual_neighbor_swap", False):
+            suffix += "swap"
+    return suffix
 
 
 def _parse_de(items) -> dict[str, str]:
@@ -338,15 +346,24 @@ def _prepare(plan: dict, args, de_tables: dict, p_adj_threshold: float,
     residual_features = None
     if getattr(args, "residual_features", "none") == "neighbor":
         # Retrieval signal as an input column of the residual head: every row is
-        # scored by a bank that excludes its own target (out-of-fold on train).
+        # scored by a bank that excludes its own target (out-of-fold on train). With
+        # --residual-neighbor-swap the *query* target is deranged instead (S control):
+        # same rows, labels and banks, only the retrieved target is wrong.
+        query = None
+        if getattr(args, "residual_neighbor_swap", False):
+            query = permute_target_assignment(rows, np.ones(len(rows), dtype=bool),
+                                              int(args.neighbor_swap_seed))
         residual_features = neighbor_prior_features(
             rows, masks, dataset.X, k=int(args.neighbors), tau=float(args.neighbor_tau),
             smoothing=float(args.prior_smoothing), n_folds=int(args.prior_folds),
             fold_seed=int(args.prior_fold_seed),
-            batch_size=int(args.neighbor_batch_size))
+            batch_size=int(args.neighbor_batch_size), query_target_index=query)
+        residual_features["swap_seed"] = (int(args.neighbor_swap_seed)
+                                          if query is not None else None)
         if args.verbose:
-            print(f"[downstream] neighbour features: columns={residual_features['columns']} "
-                  f"k={residual_features['k']} tau={residual_features['tau']} "
+            print(f"[downstream] neighbour features: query={residual_features['query']} "
+                  f"columns={residual_features['columns']} k={residual_features['k']} "
+                  f"tau={residual_features['tau']} "
                   f"supported={residual_features['fraction_supported']:.3f}", flush=True)
     return {"dataset": dataset, "flat": flat, "rows": rows, "masks": masks,
             "prior": prior, "residual_features": residual_features}
@@ -644,7 +661,10 @@ def _run_one(prepared, plan: dict, args, out_dir: Path, run_name: str, checkpoin
             "downstream_mode=plain_mlp: no frequency prior is added to the logits")
     if neighbour is not None:
         payload["residual_features"] = {
-            "kind": "neighbor_prior",
+            "kind": ("neighbor_prior_swapped" if neighbour.get("query") == "swapped"
+                     else "neighbor_prior"),
+            "query": neighbour.get("query"),
+            "swap_seed": neighbour.get("swap_seed"),
             "columns": neighbour["columns"],
             "k": neighbour["k"],
             "tau": neighbour["tau"],
@@ -864,9 +884,14 @@ def _expectation(plan: dict, args, checkpoint, response_checkpoint) -> dict:
     residual_features = None
     if getattr(args, "residual_features", "none") == "neighbor":
         # The neighbour columns are inputs of the residual, so they belong to the
-        # cell's identity: a cell trained with a different k/tau/fold split is a
-        # different cell.
-        residual_features = {"kind": "neighbor_prior", "k": int(args.neighbors),
+        # cell's identity: a cell trained with a different k/tau/fold split -- or with
+        # the shuffled query of the S control -- is a different cell.
+        swapped = bool(getattr(args, "residual_neighbor_swap", False))
+        residual_features = {"kind": ("neighbor_prior_swapped" if swapped
+                                      else "neighbor_prior"),
+                             "query": ("swapped" if swapped else "target"),
+                             "swap_seed": int(args.neighbor_swap_seed) if swapped else None,
+                             "k": int(args.neighbors),
                              "tau": float(args.neighbor_tau),
                              "smoothing": float(args.prior_smoothing),
                              "n_folds": int(args.prior_folds),
@@ -1037,6 +1062,11 @@ def main(argv: list[str] | None = None) -> int:
                              "neighbour prior [p, n, n-p, supported] to the residual "
                              "MLP input (out-of-fold on training targets; reuses "
                              "--neighbors/--neighbor-tau/--prior-folds)")
+    parser.add_argument("--residual-neighbor-swap", action="store_true",
+                        help="frequency_residual + --residual-features neighbor: build "
+                             "the columns from a fixed-point-free permutation of the "
+                             "query targets (the S control: same rows, labels, banks; "
+                             "only the retrieved target is wrong)")
     parser.add_argument("--neighbors", type=int, default=DEFAULT_NEIGHBORS,
                         help="neighbor_frequency: K nearest training targets "
                              f"(default {DEFAULT_NEIGHBORS}, fixed for this round)")
@@ -1113,7 +1143,13 @@ def main(argv: list[str] | None = None) -> int:
             "downstream_mode": args.downstream_mode,
             "prior": prior_plan,
             "residual_features": (None if args.residual_features == "none" else
-                                  {"kind": "neighbor_prior",
+                                  {"kind": ("neighbor_prior_swapped"
+                                            if args.residual_neighbor_swap
+                                            else "neighbor_prior"),
+                                   "query": ("swapped" if args.residual_neighbor_swap
+                                             else "target"),
+                                   "swap_seed": (int(args.neighbor_swap_seed)
+                                                 if args.residual_neighbor_swap else None),
                                    "columns": list(NEIGHBOR_FEATURE_COLUMNS),
                                    "k": int(args.neighbors),
                                    "tau": float(args.neighbor_tau),
@@ -1179,6 +1215,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--neighbors must be >= 1")
         if float(args.neighbor_tau) <= 0.0:
             parser.error("--neighbor-tau must be > 0 (support 0 must return the prior)")
+    elif getattr(args, "residual_neighbor_swap", False):
+        parser.error("--residual-neighbor-swap deranges the retrieval query of the "
+                     "neighbour columns; it needs --residual-features neighbor")
     if args.dry_run:
         print(json.dumps(plan, indent=2, sort_keys=True, default=str))
         return 0

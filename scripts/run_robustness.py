@@ -30,25 +30,36 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:  # allow running without installation
     sys.path.insert(0, str(ROOT / "src"))
 
-from cofi_gene.config import CROSS_VIEW_MODELS, load_config  # noqa: E402
+from cofi_gene.config import (CROSS_VIEW_MODELS, LR_SCHEDULES,  # noqa: E402
+                              MODEL_IMPLEMENTATIONS, SOURCE_IMPLEMENTATION_MODELS,
+                              load_config)
 from cofi_gene.dataset import CoFiDataset  # noqa: E402
 from cofi_gene.manifest import git_commit, sha256_file, utc_timestamp  # noqa: E402
 
 MODELS = ("b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7")
 DEFAULT_RATIOS = (0.0, 0.1, 0.3, 0.5)
 
+#: Short tag appended to a run name when the model-semantics revision is not legacy,
+#: so a v2/v3 cell can never overwrite a legacy cell of the same (model, ratio, seed).
+_IMPLEMENTATION_TAG = {"source_specific_v2": "v2", "selective_v3": "v3"}
+
 
 def run_name_for(model: str, ratio: float, seed: int, mask_other_view: bool = False,
-                 misalign_cross_view: bool = False) -> str:
+                 misalign_cross_view: bool = False,
+                 implementation: str = "legacy") -> str:
     """Deterministic run name, so re-running the sweep overwrites instead of piling up."""
     percent = int(round(float(ratio) * 100))
     suffix = ("_maskother" if mask_other_view else "") + (
         "_misalign" if misalign_cross_view else "")
+    tag = _IMPLEMENTATION_TAG.get(implementation, "")
+    if tag:
+        suffix += f"_{tag}"
     return f"{model}_drop{percent:02d}{suffix}_seed{int(seed)}"
 
 
 def plan_runs(models, ratios, seed: int, mask_other_view: bool = False,
-              misalign_cross_view: bool = False) -> list[dict]:
+              misalign_cross_view: bool = False,
+              implementation: str = "legacy") -> list[dict]:
     """Validate the sweep and return one entry per ``(model, ratio)`` pair."""
     models = tuple(models)
     if not models:
@@ -56,6 +67,18 @@ def plan_runs(models, ratios, seed: int, mask_other_view: bool = False,
     unknown = [model for model in models if model not in MODELS]
     if unknown:
         raise ValueError(f"unknown model(s) {unknown}; available: {MODELS}")
+    if implementation not in MODEL_IMPLEMENTATIONS:
+        raise ValueError(f"implementation must be one of {MODEL_IMPLEMENTATIONS}, "
+                         f"got {implementation!r}")
+    if implementation != "legacy":
+        # The revision only exists for B4-B7; refusing here is better than running
+        # B0-B3 under a name that claims a semantics they do not have.
+        unsupported = [model for model in models
+                       if model not in SOURCE_IMPLEMENTATION_MODELS]
+        if unsupported:
+            raise ValueError(
+                f"model.implementation={implementation!r} only applies to "
+                f"{SOURCE_IMPLEMENTATION_MODELS}; drop {unsupported} with --models")
     if misalign_cross_view:
         unsupported = [model for model in models if model not in CROSS_VIEW_MODELS]
         if unsupported:
@@ -71,8 +94,9 @@ def plan_runs(models, ratios, seed: int, mask_other_view: bool = False,
             plan.append({
                 "model": model,
                 "edge_drop_fraction": ratio,
+                "implementation": implementation,
                 "run_name": run_name_for(model, ratio, seed, mask_other_view,
-                                         misalign_cross_view),
+                                         misalign_cross_view, implementation),
             })
     return plan
 
@@ -121,6 +145,9 @@ def render_markdown(summary: dict) -> str:
         f"- ratios: {settings['ratios']}",
         f"- mask_other_view: {settings['mask_other_view']}",
         f"- misalign_cross_view: {settings['misalign_cross_view']}",
+        f"- model_implementation: {settings.get('model_implementation', 'legacy')}",
+        f"- lr_schedule: {settings.get('lr_schedule')}",
+        f"- record_budget: {settings.get('record_budget')}",
         "",
         "Evaluation positives and the fixed negative sample are identical in every",
         "cell; only each channel's encoding (training) graph was thinned. B0 ignores",
@@ -176,16 +203,30 @@ def main(argv: list[str] | None = None) -> int:
                         help="shuffle the A/B gene correspondence inside fusion")
     parser.add_argument("--summary-name", default="summary",
                         help="basename of the summary json/md files")
+    parser.add_argument("--model-implementation", choices=MODEL_IMPLEMENTATIONS,
+                        default="legacy",
+                        help="model semantics for B4-B7 (default 'legacy'); with a "
+                             "non-legacy revision --models must stay inside B4-B7")
+    parser.add_argument("--lr-schedule", choices=LR_SCHEDULES, default=None,
+                        help="optim.lr_schedule override ('none' | 'cosine'), so a "
+                             "robustness cell can share the upstream budget")
+    parser.add_argument("--record-budget", action="store_true",
+                        help="write the budget audit block (saturated / epochs_used) "
+                             "into every metrics.json of the sweep")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the run plan and exit (no dataset, no torch)")
     args = parser.parse_args(argv)
 
     plan = plan_runs(args.models, args.ratios, args.seed, args.mask_other_view,
-                     args.misalign_cross_view)
+                     args.misalign_cross_view, args.model_implementation)
     out_dir = Path(args.out_dir)
     if args.dry_run:
         print(json.dumps({"plan": plan, "out_dir": str(out_dir),
-                          "config_dir": args.config_dir}, indent=2, sort_keys=True))
+                          "config_dir": args.config_dir,
+                          "model_implementation": args.model_implementation,
+                          "lr_schedule": args.lr_schedule,
+                          "record_budget": bool(args.record_budget)},
+                         indent=2, sort_keys=True))
         return 0
 
     from cofi_gene.train import train_link_prediction  # torch is imported lazily
@@ -204,7 +245,10 @@ def main(argv: list[str] | None = None) -> int:
                 "models": list(args.models),
                 "mask_other_view": bool(args.mask_other_view),
                 "misalign_cross_view": bool(args.misalign_cross_view),
-                "device": args.device, "epochs_override": args.epochs}
+                "device": args.device, "epochs_override": args.epochs,
+                "model_implementation": args.model_implementation,
+                "lr_schedule": args.lr_schedule,
+                "record_budget": bool(args.record_budget)}
 
     results: list[dict] = []
     for item in plan:
@@ -216,19 +260,32 @@ def main(argv: list[str] | None = None) -> int:
             "runtime": {"seed": int(args.seed), "out_dir": str(out_dir),
                         "run_name": item["run_name"], "device": args.device},
         }
+        optim_override: dict = {}
         if args.epochs is not None:
-            overrides["optim"] = {"epochs": int(args.epochs)}
+            optim_override["epochs"] = int(args.epochs)
+        if args.lr_schedule is not None:
+            optim_override["lr_schedule"] = args.lr_schedule
+        if args.record_budget:
+            optim_override["record_budget"] = True
+        if optim_override:
+            overrides["optim"] = optim_override
+        if args.model_implementation != "legacy":
+            # Same override key the trainer and run_experiments.py use, so a cell's
+            # recorded config (and its run-name hash) states its semantics.
+            overrides["model"] = {"implementation": args.model_implementation}
         config = load_config(Path(args.config_dir) / f"{item['model']}.yaml", overrides)
         record = train_link_prediction(dataset, config, device=args.device,
                                        out_dir=out_dir)
         entry = {
             "model": item["model"],
             "edge_drop_fraction": item["edge_drop_fraction"],
+            "implementation": item["implementation"],
             "run_name": record["run_name"],
             "run_dir": str(out_dir / record["run_name"]),
             "best_epoch": record["best_epoch"],
             "best_val_mean_ap": record["best_val_mean_ap"],
             "test": record["test"],
+            "budget": record.get("budget"),
             "perturbation": record.get("perturbation"),
         }
         results.append(entry)
