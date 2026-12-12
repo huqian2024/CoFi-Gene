@@ -27,6 +27,7 @@
 | 12 | **中期报告草稿**（Proposal / Related Work / Preliminary Results） | 2026-12-08 | [`docs/MIDTERM_REPORT_2026-12-08.md`](MIDTERM_REPORT_2026-12-08.md)（内部版，含复现口径）与 [`MIDTERM_REPORT_2026-12-08.tex`](MIDTERM_REPORT_2026-12-08.tex)（**提交版 LaTeX，无复现细节**） | 本工作区，仓库基线 `16c1388` | 只读性汇总，正式图表仍由 `scripts/make_report_tables.py`、`scripts/make_figures.py` 生成 | — | **无新增代码/数字**：所有真实数据数字转录自上面第 1、4–8 行报告；`.tex` 版按课程结构重写，数字与 `.md` 一致 |
 | 13 | **selective_v3 + 训练预算开关 + 残差检索特征**（代码） | 2026-12-08 | [`docs/SELECTIVE_V3_IMPLEMENTATION_2026-12-08.md`](SELECTIVE_V3_IMPLEMENTATION_2026-12-08.md)（决策 D-047/D-048/D-049） | 本工作区 | `python -m cofi_gene.train --config configs/b4_v3.yaml`（B5–B7 同名）、`scripts/run_downstream_de.py --downstream-mode frequency_residual --residual-features neighbor` | `runs/<v3 run>/`、`runs/m6/residual_neighbor/<run>/` | `pytest -q` → **462 passed, 1 skipped**（+32）；逐模型等价、门控梯度来源、候选池、折外特征均有用例 |
 | 14 | 12-08 三种子复现（相似扰动频率 + 频率残差） | 2026-12-08 | [`docs/M6_FREQUENCY_REPLICATION_2026-12-08.md`](M6_FREQUENCY_REPLICATION_2026-12-08.md) | 服务器检出 `28df23e`（CPU） | `scripts/run_downstream_de.py --downstream-mode frequency_residual` | 服务器 `runs/dec08/` | 未本地复算；`neighbor_frequency` 与 12-06 逐目标完全一致，残差增益三种子全为正（已并入中期报告 §3.7） |
+| 15 | 12-09 selective_v3 与邻居残差真实数据试跑 | 2026-12-09 | [`docs/SELECTIVE_V3_REAL_DATA_2026-12-09.md`](SELECTIVE_V3_REAL_DATA_2026-12-09.md) | 服务器检出 `46776ba`（GPU 已恢复） | `python -m cofi_gene.train --config configs/b4_v3.yaml`、`scripts/run_downstream_de.py --downstream-mode frequency_residual --residual-features neighbor` | 服务器 `runs/dec09/` | 未本地复算；该轮只跑 seed 42，结论见下方「2026-12-09」小节 |
 
 **上机执行入口**：[`docs/FINAL_TRAINING_RUNBOOK_2026-12-04.md`](FINAL_TRAINING_RUNBOOK_2026-12-04.md) 是服务器端
 一次跑完「数据审计 → Stage 1/2/3/4/5 → 聚合与三类图 → 下游 M6」的顺序表（含判据与故障处理）；
@@ -39,7 +40,29 @@
   但它与服务器 `codex/m6-downstream` 不是同一份代码，两边数字不可互换，必须重跑才能对齐。
 - 第 9/10 行是工程与入口开发，**没有新增模型**：B0–B7 范围不变，合成用例只作代码证据，不代表真实数据结论。
 
-## 2026-12-08 `selective_v3` + 训练预算开关 + 残差检索特征（**只有代码与合成用例；本轮未训练真实数据**）
+## 2026-12-09 真实数据试跑（队友）：v3 门控/候选池与邻居残差（**单种子，seed 42**）
+
+报告 [`docs/SELECTIVE_V3_REAL_DATA_2026-12-09.md`](SELECTIVE_V3_REAL_DATA_2026-12-09.md)。三条解读必须一起读：
+
+1. **导出门控确实在动，但上游 AP 不该指望它动**。用真实 checkpoint 重算，`|w_A − 1|` 的均值在 B4/B6/B7
+   分别是 0.3074 / 0.1823 / 0.2939，且每行 `w_A + w_B = 2` —— 门控做了按基因、按特征的重加权。
+   但上游打分用的是 `E_A`/`E_B`（不是导出），所以 **v3 与 v2 的上游差异来自辅助损失 + 余弦预算 + 设备**，
+   不是门控本身。把"上游 AP 没涨"当成门控失效是错的判据；门控的判据在下游。
+2. **候选池（bank）在单种子下没有收益**：B5 v3 0.9499/0.9475、B6 v3 0.9491/0.9476，均低于 v2 的同格
+   （B5 0.9510/0.9538、B6 0.9535/0.9595），且 B5 顶到 200 轮上限。中期报告里"2 候选选择空间太小"的假设
+   **本轮没有得到支持**，终稿应按负面结果写（或至少写明"在该预算与单种子下未观察到收益"）。
+3. **下游"先验 + 邻居特征 + 残差"是目前最强结果**：B6 v2 从 0.3288 升到 **0.3481**、v3 从 0.3281 升到
+   **0.3507**（历史频率 0.3231），整体 AP 0.406 / 0.440。邻居特征在两个版本上分别贡献 +0.0193 / +0.0226，
+   约是"只用残差"（+0.0056~+0.0061，12-08 三种子）的 **3–4 倍**。
+   **但它只有单种子**，且 v2/v3 两列的设备与上游配置同时不同。
+
+**必须补的一个对照（否则这条最强结论站不住）**：邻居特征由**真实扰动目标**的特征检索而来，所以现有的
+"目标置换"对照（只置换 MLP 的目标 embedding）不能隔离表示的贡献 —— 置换后仍有 0.3325 / 0.3399 > 先验。
+需要 S 型对照：固定标签与特征、只把**检索查询**换成 derangement 后的目标向量
+（`neighbor_frequency` 的 S 已这么做，`--residual-features neighbor` 目前还没有）。
+`neighbor_prior_features` 缺少 `query_target_index` 参数，属于**已知缺口**，不是已实现项。
+
+
 
 方向来自中期报告的四条实测结论（融合未超单图 / 2 候选注意力落后 / 17-of-24 预算饱和 / 下游靠先验）。
 本轮**不新增模型编号**（仍是 B0–B7），只加一个实现版本与三个默认关闭的开关；详见
